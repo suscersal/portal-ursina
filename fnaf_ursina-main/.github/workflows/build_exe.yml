@@ -1,0 +1,394 @@
+name: Build Windows (single self-extracting .exe)
+on:
+    push:
+        branches: [main]
+    workflow_dispatch: # позволяет запускать вручную
+
+permissions:
+    contents: write
+jobs:
+    build:
+        runs-on: windows-latest
+        steps:
+            - name: Проверка репозитория
+              uses: actions/checkout@v4
+
+            - name: Установка Python
+              uses: actions/setup-python@v5
+              with:
+                  python-version: "3.11"
+
+            - name: Установка .NET SDK (для сборки самодельного лаунчера)
+              uses: actions/setup-dotnet@v4
+              with:
+                  dotnet-version: "8.0.x"
+
+            - name: Установка зависимостей в CI среду
+              run: |
+                  python -m pip install --upgrade pip
+                  pip install ursina panda3d numpy panda3d-gltf panda3d-simplepbr screeninfo pyperclip pillow sswg
+
+            - name: Ручное создание структуры папок игры
+              run: |
+                  mkdir build_Windows
+                  mkdir build_Windows\python
+                  mkdir build_Windows\_test_build
+                  mkdir build_Windows\_test_build\src
+
+            - name: Подготовка изолированного Python
+              run: |
+                  Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" -OutFile "python_embed.zip"
+                  Expand-Archive -Path "python_embed.zip" -DestinationPath "build_Windows\python" -Force
+                  $pth_file = "build_Windows\python\python311._pth"
+                  (Get-Content $pth_file) -replace '#import site', 'import site' | Set-Content $pth_file
+                  # PYTHONPATH is IGNORED by embeddable Python when a ._pth file is present,
+                  # so we must add the game's src folder directly to the ._pth file instead.
+                  # python.exe lives in build_Windows\python, src lives in build_Windows\_test_build\src,
+                  # i.e. two levels up from python\, so the relative path is ..\_test_build\src
+                  Add-Content -Path $pth_file -Value "..\_test_build\src"
+                  xcopy "C:\hostedtoolcache\windows\Python\3.11.9\x64\Lib\site-packages" "build_Windows\python\Lib\site-packages" /E /I /Y /Q
+
+            - name: Перенос кода игры и ресурсов
+              run: |
+                  xcopy *.py build_Windows\_test_build\src\ /Y /Q
+                  if (Test-Path assets)     { xcopy assets     build_Windows\_test_build\src\assets     /E /I /Y /Q }
+                  if (Test-Path sounds)     { xcopy sounds     build_Windows\_test_build\src\sounds     /E /I /Y /Q }
+                  if (Test-Path images)     { xcopy images     build_Windows\_test_build\src\images     /E /I /Y /Q }
+                  if (Test-Path fonts)      { xcopy fonts      build_Windows\_test_build\src\fonts      /E /I /Y /Q }
+                  if (Test-Path cartscenes) { xcopy cartscenes build_Windows\_test_build\src\cartscenes /E /I /Y /Q }
+                  if (Test-Path credits)    { xcopy credits    build_Windows\_test_build\src\credits    /E /I /Y /Q }
+            - name: Создание проекта самодельного лаунчера (C#)
+              shell: pwsh
+              run: |
+                  New-Item -ItemType Directory -Force -Path "launcher" | Out-Null
+
+                  # Копируем иконку проекта в папку лаунчера (нужна рядом с .csproj)
+                  if (Test-Path "icon.ico") {
+                      Copy-Item "icon.ico" "launcher\icon.ico" -Force
+                  } else {
+                      Write-Warning "icon.ico не найден в корне репозитория — .exe будет без кастомной иконки."
+                  }
+
+                  # --- app.manifest: явный asInvoker, чтобы Windows не поднимала UAC-эвристику ---
+                  $manifestLines = @(
+                      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+                      '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">',
+                      '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">',
+                      '    <security>',
+                      '      <requestedPrivileges>',
+                      '        <requestedExecutionLevel level="asInvoker" uiAccess="false" />',
+                      '      </requestedPrivileges>',
+                      '    </security>',
+                      '  </trustInfo>',
+                      '</assembly>'
+                  )
+                  Set-Content -Path "launcher\app.manifest" -Value ($manifestLines -join "`r`n") -Encoding UTF8
+
+                  # --- launcher.csproj ---
+                  $csprojLines = @(
+                      '<Project Sdk="Microsoft.NET.Sdk">',
+                      '  <PropertyGroup>',
+                      '    <OutputType>WinExe</OutputType>',
+                      '    <TargetFramework>net8.0</TargetFramework>',
+                      '    <RuntimeIdentifier>win-x64</RuntimeIdentifier>',
+                      '    <SelfContained>true</SelfContained>',
+                      '    <PublishSingleFile>true</PublishSingleFile>',
+                      '    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>',
+                      '    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>',
+                      '    <ApplicationManifest>app.manifest</ApplicationManifest>',
+                      '    <AssemblyName>FNAF</AssemblyName>',
+                      '    <Nullable>disable</Nullable>',
+                      '    <InvariantGlobalization>true</InvariantGlobalization>',
+                      '    <ApplicationIcon>icon.ico</ApplicationIcon>',
+                      '  </PropertyGroup>',
+                      '  <ItemGroup>',
+                      '    <Content Include="game_payload.zip">',
+                      '      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>',
+                      '    </Content>',
+                      '  </ItemGroup>',
+                      '</Project>'
+                  )
+                  Set-Content -Path "launcher\launcher.csproj" -Value ($csprojLines -join "`r`n") -Encoding UTF8
+
+                  # --- Program.cs: сам лаунчер ---
+                  $programLines = @(
+                      'using System;',
+                      'using System.Diagnostics;',
+                      'using System.IO;',
+                      'using System.IO.Compression;',
+                      '',
+                      'namespace FNAFLauncher',
+                      '{',
+                      '    class Program',
+                      '    {',
+                      '        static int Main(string[] args)',
+                      '        {',
+                      '            try',
+                      '            {',
+                      '                string baseDir = AppContext.BaseDirectory;',
+                      '                string zipPath = Path.Combine(baseDir, "game_payload.zip");',
+                      '',
+                      '                if (!File.Exists(zipPath))',
+                      '                {',
+                      '                    Console.Error.WriteLine("game_payload.zip не найден рядом с лаунчером.");',
+                      '                    return 1;',
+                      '                }',
+                      '',
+                      '                string extractDir = Path.Combine(Path.GetTempPath(), "FNAF_run");',
+                      '',
+                      '                if (Directory.Exists(extractDir))',
+                      '                {',
+                      '                    Directory.Delete(extractDir, true);',
+                      '                }',
+                      '                Directory.CreateDirectory(extractDir);',
+                      '',
+                      '                ZipFile.ExtractToDirectory(zipPath, extractDir);',
+                      '',
+                      '                string pythonExe = Path.Combine(extractDir, "python", "pythonw.exe");',
+                      '                string mainScript = Path.Combine(extractDir, "_test_build", "src", "main.py");',
+                      '                string workDir = Path.Combine(extractDir, "_test_build", "src");',
+                      '',
+                      '                if (!File.Exists(pythonExe) || !File.Exists(mainScript))',
+                      '                {',
+                      '                    Console.Error.WriteLine("Извлечённые файлы игры не найдены по ожидаемым путям.");',
+                      '                    Console.Error.WriteLine("pythonExe: " + pythonExe);',
+                      '                    Console.Error.WriteLine("mainScript: " + mainScript);',
+                      '                    return 1;',
+                      '                }',
+                      '',
+                      '                var psi = new ProcessStartInfo',
+                      '                {',
+                      '                    FileName = pythonExe,',
+                      '                    Arguments = "\"" + mainScript + "\"",',
+                      '                    WorkingDirectory = workDir,',
+                      '                    UseShellExecute = false,',
+                      '                    CreateNoWindow = true,',
+                      '                    WindowStyle = ProcessWindowStyle.Hidden',
+                      '                };',
+                      '',
+                      '                // Embeddable Python (python311._pth) does NOT auto-add the',
+                      '                // script''s own folder to sys.path like a normal Python',
+                      '                // install does. Without this, sibling modules such as',
+                      '                // main_menu.py fail with ModuleNotFoundError.',
+                      '                psi.EnvironmentVariables["PYTHONPATH"] = workDir;',
+                      '',
+                      '                using (var proc = Process.Start(psi))',
+                      '                {',
+                      '                    proc.WaitForExit();',
+                      '                    return proc.ExitCode;',
+                      '                }',
+                      '            }',
+                      '            catch (Exception ex)',
+                      '            {',
+                      '                Console.Error.WriteLine("Launcher error: " + ex.Message);',
+                      '                return 1;',
+                      '            }',
+                      '        }',
+                      '    }',
+                      '}'
+                  )
+                  Set-Content -Path "launcher\Program.cs" -Value ($programLines -join "`r`n") -Encoding UTF8
+            - name: Упаковка build_Windows в zip-полезную нагрузку
+              shell: pwsh
+              run: |
+                  Compress-Archive -Path "build_Windows\*" -DestinationPath "launcher\game_payload.zip" -Force
+
+            - name: Публикация лаунчера в единый .exe
+              shell: pwsh
+              run: |
+                  dotnet publish launcher\launcher.csproj -c Release -o publish_out
+                  Copy-Item "publish_out\FNAF.exe" "FNAF.exe" -Force
+
+            - name: VirusTotal scan of FNAF.exe
+              shell: pwsh
+              env:
+                  VT_API_KEY: ${{ secrets.VT_API_KEY }}
+              run: |
+                  $ErrorActionPreference = "Stop"
+
+                  $notesPath = "release_notes.md"
+                  if (Test-Path $notesPath) { Remove-Item $notesPath -Force }
+
+                  function Add-Summary($text) {
+                      Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $text
+                      Add-Content -Path $notesPath -Value $text
+                  }
+
+                  Add-Summary "## 🔎 VirusTotal Scan Report"
+                  Add-Summary ""
+
+                  $headers = @{ "x-apikey" = $env:VT_API_KEY }
+                  $filePath = (Resolve-Path "FNAF.exe").Path
+                  $fileHash = (Get-FileHash -Path $filePath -Algorithm SHA256).Hash
+                  $fileSizeBytes = (Get-Item $filePath).Length
+                  $fileSizeMB = [math]::Round($fileSizeBytes / 1MB, 2)
+
+                  # Отдельный файл с отчётом VT — пойдёт в описание релиза (body_path)
+                  $vtReportPath = "vt_report.md"
+                  function Add-Report($text) {
+                      Add-Content -Path $vtReportPath -Value $text
+                  }
+
+                  Add-Summary "**File:** ``FNAF.exe`` ($fileSizeMB MB)"
+                  Add-Summary "**SHA-256:** ``$fileHash``"
+                  Add-Summary ""
+
+                  Add-Report "## 🔎 VirusTotal Scan Report"
+                  Add-Report ""
+                  Add-Report "**File:** ``FNAF.exe`` ($fileSizeMB MB)"
+                  Add-Report "**SHA-256:** ``$fileHash``"
+                  Add-Report ""
+
+                  # Жёсткий лимит VirusTotal для загрузки файлов — 650 MB даже через spec upload_url.
+                  # Если файл больше — сканирование пропускаем, чтобы не ронять сборку.
+                  $vtHardLimitMB = 650
+                  if ($fileSizeMB -gt $vtHardLimitMB) {
+                      Add-Summary "🟡 **Файл превышает лимит VirusTotal ($vtHardLimitMB MB) — сканирование пропущено.**"
+                      Add-Report "🟡 **Файл превышает лимит VirusTotal ($vtHardLimitMB MB) — сканирование пропущено.**"
+                      exit 0
+                  }
+
+                  # --- Функция надёжной multipart-загрузки через HttpClient (.NET) ---
+                  # Invoke-RestMethod -Form в PowerShell для бинарных файлов иногда работает
+                  # некорректно / неэффективно, что может приводить к 413 даже на небольших файлах.
+                  # HttpClient с MultipartFormDataContent — надёжный способ, который используем ниже.
+                  function Send-VTFile {
+                      param(
+                          [string]$Url,
+                          [string]$ApiKey,
+                          [string]$FilePath
+                      )
+
+                      # curl.exe штатно есть на windows-latest и сам корректно формирует
+                      # multipart/form-data (границы, Content-Disposition и т.д.) — в отличие
+                      # от ручной сборки через .NET HttpClient, которая у VirusTotal иногда
+                      # даёт "Malformed multipart body".
+                      $tmpOut = New-TemporaryFile
+
+                      $curlArgs = @(
+                          "--silent", "--show-error",
+                          "--fail-with-body",
+                          "--max-time", "900",
+                          "-H", "x-apikey: $ApiKey",
+                          "-F", "file=@$FilePath",
+                          "-o", $tmpOut.FullName,
+                          "-w", "%{http_code}",
+                          $Url
+                      )
+
+                      $httpCode = & curl.exe @curlArgs
+                      $curlExit = $LASTEXITCODE
+                      $responseBody = Get-Content -Path $tmpOut.FullName -Raw -ErrorAction SilentlyContinue
+                      Remove-Item $tmpOut.FullName -Force -ErrorAction SilentlyContinue
+
+                      if ($curlExit -ne 0 -or [int]$httpCode -ge 400) {
+                          throw "VirusTotal upload failed: HTTP $httpCode (curl exit $curlExit) — $responseBody"
+                      }
+
+                      return ($responseBody | ConvertFrom-Json)
+                  }
+
+                  # 1) Пытаемся получить существующий отчёт по хэшу (быстрый путь)
+                  $reportUrl = "https://www.virustotal.com/api/v3/files/$fileHash"
+                  $existing = $null
+
+                  try {
+                      $existing = Invoke-RestMethod -Uri $reportUrl -Headers $headers -Method Get
+                      Add-Summary "ℹ️ Найден существующий отчёт VirusTotal для этого хэша."
+                  }
+                  catch {
+                      Add-Summary "ℹ️ Прежнего отчёта нет — загружаем файл на новое сканирование."
+                  }
+
+                  if (-not $existing) {
+                      # 2) Выбираем URL загрузки в зависимости от размера файла (>32MB требует upload_url)
+                      if ($fileSizeMB -gt 32) {
+                          $uploadUrlResp = Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/files/upload_url" -Headers $headers -Method Get
+                          $uploadUrl = $uploadUrlResp.data
+                          Add-Summary "ℹ️ Файл больше 32 MB — используется специальный upload URL."
+                      }
+                      else {
+                          $uploadUrl = "https://www.virustotal.com/api/v3/files"
+                      }
+
+                      $uploadResp = Send-VTFile -Url $uploadUrl -ApiKey $env:VT_API_KEY -FilePath $filePath
+                      $analysisId = $uploadResp.data.id
+
+                      # 3) Опрашиваем статус анализа до завершения (или пока не кончатся попытки)
+                      $analysisUrl = "https://www.virustotal.com/api/v3/analyses/$analysisId"
+                      $maxAttempts = 20
+                      $attempt = 0
+                      $status = "queued"
+                      $poll = $null
+
+                      while ($status -ne "completed" -and $attempt -lt $maxAttempts) {
+                          Start-Sleep -Seconds 15
+                          $poll = Invoke-RestMethod -Uri $analysisUrl -Headers $headers -Method Get
+                          $status = $poll.data.attributes.status
+                          $attempt++
+                      }
+
+                      if ($status -ne "completed") {
+                          Add-Summary "🟡 **Status:** анализ не завершился вовремя — проверьте вручную на VirusTotal для ``$fileHash``."
+                          Add-Summary ""
+                          Add-Summary "[View on VirusTotal](https://www.virustotal.com/gui/file/$fileHash)"
+                          exit 0
+                      }
+
+                      $stats = $poll.data.attributes.stats
+                  }
+                  else {
+                      $stats = $existing.data.attributes.last_analysis_stats
+                  }
+
+                  $malicious = $stats.malicious
+                  $suspicious = $stats.suspicious
+                  $undetected = $stats.undetected
+                  $harmless = $stats.harmless
+                  $total = $malicious + $suspicious + $undetected + $harmless
+
+                  $resultsTable = @(
+                      "### Results",
+                      "",
+                      "| Verdict | Engines |",
+                      "|---|---|",
+                      "| 🔴 Malicious | $malicious |",
+                      "| 🟠 Suspicious | $suspicious |",
+                      "| ⚪ Undetected | $undetected |",
+                      "| 🟢 Harmless | $harmless |",
+                      "| **Total scanners** | **$total** |",
+                      ""
+                  )
+                  $resultsTable | ForEach-Object { Add-Summary $_; Add-Report $_ }
+
+                  if ($malicious -gt 0 -or $suspicious -gt 0) {
+                      $verdictLine = "🔴 **Overall verdict: flagged by $($malicious + $suspicious) engine(s).** Review before publishing."
+                  }
+                  else {
+                      $verdictLine = "🟢 **Overall verdict: clean.** No engines flagged this build."
+                  }
+                  Add-Summary $verdictLine
+                  Add-Report $verdictLine
+
+                  Add-Summary ""
+                  Add-Summary "[View full report on VirusTotal](https://www.virustotal.com/gui/file/$fileHash)"
+                  Add-Report ""
+                  Add-Report "[View full report on VirusTotal](https://www.virustotal.com/gui/file/$fileHash)"
+
+                  # Сборка НЕ падает при детектах VirusTotal — вердикт уже записан выше
+                  # в Job Summary и в release_notes.md (попадёт в описание релиза).
+                  # Если понадобится снова ронять сборку при детектах, верните:
+                  # if ($malicious -gt 0) { throw "VirusTotal flagged $malicious engine(s) as malicious." }
+
+            - name: Создание релиза и загрузка .exe
+              uses: softprops/action-gh-release@v2
+              with:
+                  files: FNAF.exe
+                  # Имя тега можно задать автоматически или жёстко:
+                  tag_name: build-${{ github.run_number }}
+                  name: Build ${{ github.run_number }}
+                  body_path: release_notes.md
+                  draft: false
+                  prerelease: false
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

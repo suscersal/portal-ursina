@@ -1,6 +1,0 @@
--f android_wheels
-panda3d
-panda3d-gltf
-panda3d-simplepbr
-pillow
-ursina

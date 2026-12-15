@@ -34,7 +34,7 @@ for n in ('fps_counter', 'entity_counter', 'collider_counter', 'exit_button', 'c
     if w: w.enabled = False
 
 ROOM, PIT, PW, PH, EYE, RADIUS, CROSS = 10, 3, 2.2, 3.4, 1.7, .3, .02
-COLORS = (color.rgb32(170, 80, 255), color.rgb32(120, 240, 60))
+COLORS = (color.rgb32(30, 140, 255), color.rgb32(255, 150, 10))
 
 
 # ── звуки: синтезируются при первом запуске ──
@@ -157,6 +157,13 @@ def own(name, fallback):
 
 
 CERAMIC, METAL, FLOOR = own('panel', CERAMIC), own('wall', METAL), own('floor', FLOOR)
+PLATE = METAL                                        # стены без порталов: металлические пластины
+_plate = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models', 'metal_block.png')
+if os.path.exists(_plate):
+    _im = Image.open(_plate).convert('RGB').crop((135, 8, 249, 122))
+    _im = _im.point(lambda v: min(255, int(v * 1.7) + 12)).resize((512, 512), Image.LANCZOS)
+    PLATE = Texture(_im.convert('RGBA'))
+    PLATE.filtering, PLATE.src = 'mipmap', _im
 CELL = make((66, 70, 80), 14, d_cell, 4)
 GOO = make((28, 125, 92), 45, None, 30)
 
@@ -271,7 +278,7 @@ def wall_quad(name, u0, u1, y0, y1, inset, tex, reps):
 
 for name, (axis, sign, rot) in WALLS.items():
     wall_ent[name] = Entity()
-    wall_quad(name, -10, 10, -4, 6, 0, METAL, (8, 4))
+    wall_quad(name, -10, 10, -4, 6, 0, PLATE, (8, 4))
     for y, col in ((.12, rgb(40, 42, 48)), (4.25, rgb(120, 205, 225)), (5.3, rgb(60, 64, 74))):
         on_wall(name, -10, 10, ROOM - .001, .002, y, .2, None, col)
 
@@ -322,7 +329,8 @@ def model_files(key):
     if not os.path.isdir(MODELS):
         return []
     return [os.path.join(MODELS, n) for n in sorted(os.listdir(MODELS))
-            if n.lower().endswith(('.glb', '.gltf', '.obj')) and key in n.lower()]
+            if n.lower().endswith(('.glb', '.gltf', '.obj')) and key in n.lower()
+            and not (key == 'cube' and 'reflection' in n.lower())]   # отражатель не идёт в обычные кубы
 
 
 def load_glb(key, size, parent, index=0, turn=0, bottom=True):
@@ -435,8 +443,6 @@ class Cell(Entity):
         super().__init__(position=home)
         self.home = Vec3(*home)
         self.vel, self.hang = Vec3(0, 0, 0), False
-        if len(cubes) % 2 and load_glb('metal', 1, self, bottom=False):
-            return
         if load_glb('cube', 1, self, len(cubes), bottom=False):
             return
         tube = Cylinder(24, start=-.5)
@@ -494,10 +500,52 @@ EXTRA[FIRST_GUARD] = {'guards': [(0, 6.5, 180)]}
 EXTRA[FIRST_GUARD + 1] = {'guards': [(7.2, 7, 90)]}
 EXTRA[FIRST_GUARD + 2] = {'guards': [(0, -5, 0), (-4, 7, -90)], 'floor': True}
 
+# уровни с кубом-отражателем и подвижной панелью
+EXTRA[len(LEVELS)] = {'beam': ((-10, -7), (-10, 5)), 'screen': 0, 'mirror': True}
+LEVELS.append(('Отражение', {'s': [(-10, 10)], 'e': FAR}, [(0, .5, -4)], []))
+EXTRA[len(LEVELS)] = {'beam': ((-10, -7), (-10, 5)), 'screen': 0, 'mover': ('e', 5.5, 2.9, .8)}
+LEVELS.append(('Поймай момент', {'e': NEAR}, [], []))
+
+# финальный блок: механики в порядке Portal — кубы, турели, всё вместе
+for _name, _zones, _cubes, _plates, _extra in (
+        ('Три груза', {'w': NEAR, 'e': BOTH}, [(-6, .5, -5), (0, .5, -8), (6, .5, 6)], [(6, -7), (-6, 6), (0, 7)], {}),
+        ('Под прицелом', {'w': NEAR, 'e': FAR}, [(-5, .5, -7)], [(-6, 6)], {'guards': [(6, 7, -90)]}),
+        ('Караул', {'w': BOTH, 'e': BOTH}, [], [], {'guards': [(5, 6, -90), (-5, 8, 90)]}),
+        ('Свет и груз', {'e': BOTH}, [(4, .5, -4)], [(4, 4.5)], {'beam': ((-10, -7), (-10, 7))}),
+        ('Экзамен', {'s': [(-10, 10)], 'e': FAR}, [(0, .5, -4), (5, .5, -5)], [(-4, 8)],
+         {'beam': ((-10, -7), (-10, 5)), 'screen': 0, 'mirror': True, 'guards': [(7, 8, -90)]})):
+    if _extra:
+        EXTRA[len(LEVELS)] = _extra
+    LEVELS.append((_name, _zones, _cubes, _plates))
+screen_z, mover, charge = None, None, 0.0
+beam_y = EYE - .5
+MOVER_HALF = 1.6
+
+
+def update_movers(dt):
+    """Панель ездит по стене и возит на себе порталы."""
+    if not mover:
+        return
+    name, mid, amp, speed = mover['cfg']
+    mover['t'] += dt
+    u = mover['u'] = mid + amp * sin(mover['t'] * speed)
+    side = 'z' if WALLS[name][0] == 0 else 'x'
+    setattr(mover['panel'], side, u)
+    for p in portals:
+        if p.wall == name and p.stick is not None:
+            p.u = u + p.stick
+            setattr(p, side, p.u)
+
 
 # ── Дозорный: свой враг ──
 SND['alarm'] = sound('alarm', 600, 1100, .25, 0, .35)
 SND['zap'] = sound('zap', 1500, 300, .07, .5, .35)
+VOICE = {}                                           # голос турели: sounds/Turret_turret_<вид>_*.wav
+for _kind in ('active', 'search', 'autosearch'):
+    _dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sounds')
+    VOICE[_kind] = [base.loader.loadSfx(Filename.fromOsSpecific(os.path.join(_dir, f)))
+                    for f in sorted(os.listdir(_dir) if os.path.isdir(_dir) else [])
+                    if f.startswith(f'Turret_turret_{_kind}_')]
 SEE, AIM = 14, .8                                    # дальность зрения и время на прицеливание
 guards, health = [], 100.0
 
@@ -552,6 +600,10 @@ class Guard(Entity):
     def __init__(self, x, z, facing):
         super().__init__(position=(x, 0, z), rotation_y=facing)
         self.facing, self.alert, self.tip, self.dead, self.vy, self.cool = facing, 0.0, 0.0, False, 0.0, 0.0
+        self.was_seen, self.idle = False, random.uniform(2, 8)
+        self.thrash, self.rig = 0.0, {}
+        self.raw = Vec3(x, .7, z)
+        self.fragile = False
         self.body = Entity(parent=self)
         dark, steel = rgb(38, 48, 66), rgb(120, 135, 155)
         for sx in (-.3, .3):
@@ -584,20 +636,49 @@ class Guard(Entity):
                     e.visible_self = False
             self.actor.reparentTo(self)
             self.actor.setH(180)                      # модель смотрит в обратную сторону
+            self.rig_up()
             self.sight.world_parent = scene           # луч идёт от глаза модели в мировых координатах
             decor.append(self.sight)
-            self.play('Search', True)
 
-    def play(self, name, loop=False):
-        if self.actor and name != self.clip and name in self.actor.getAnimNames():
-            self.clip, self.since = name, time.time()
-            (self.actor.loop if loop else self.actor.play)(name)
+    def rig_up(self):
+        """Свои руки на кости турели: створки, стволы, прицел, антенна."""
+        names = {'aim': 'Aim_LR_7', 'wl': 'LFT_Wing_2', 'wr': 'RT_Wing_5', 'gl': 'LFT_Gun1_0', 'gl2': 'LFT_Gun2_1',
+                 'gr': 'RT_Gun1_3', 'gr2': 'RT_Gun2_4', 'ant': 'antenna_bone_11'}
+        have = {j.getName() for j in self.actor.getJoints()}
+        self.rig = {k: self.actor.controlJoint(None, 'modelRoot', n) for k, n in names.items() if n in have}
+        self.rest = {k: j.getPos() for k, j in self.rig.items()}
+        self.open = 0.0
+
+    def animate(self, dt, want, yaw, shot, wild=False):
+        """Как в Portal: заметила — створки выезжают со стволами; потеряла — прячутся."""
+        if not self.actor or not self.rig:
+            return
+        self.open = lerp(self.open, 1.0 if want else 0.0, min(1, dt * (14 if want else 5)))
+        t = time.time() * 23 + self.x
+        for k, j in self.rig.items():
+            r = self.rest[k]
+            if k in ('wl', 'wr'):
+                side = -1 if k == 'wl' else 1
+                flap = sin(t + side) * .06 if wild else 0
+                j.setX(r.x + side * (.13 * self.open + flap))
+            elif k[0] == 'g':                               # стволы по очереди отдают назад
+                kick = .045 if shot and (int(time.time() * 16) + (k[1] == 'r')) % 2 else 0
+                j.setZ(r.z + kick)
+            elif k == 'ant':
+                j.setY(r.y + .09 * self.open)
+        if 'aim' in self.rig:
+            self.rig['aim'].setH(sin(t * .7) * 35 if wild else -yaw)
 
     def knock(self):
         if not self.dead:
             self.dead = True
             self.sight.enabled = self.beam2.enabled = False
+            self.thrash = 1.3                        # упав, палит во все стороны
             SND['die'].play()
+
+    def say(self, kind):
+        if VOICE[kind] and (self.position - pos).length() < 16:
+            random.choice(VOICE[kind]).play()
 
     def through_portal(self):
         """Виден ли игрок в портале: его «отражение» за входом и линия через овал."""
@@ -616,7 +697,9 @@ class Guard(Entity):
             x, y = front.x + (back.x - front.x) * k, front.y + (back.y - front.y) * k
             if (x / (PW / 2)) ** 2 + (y / (PH / 2)) ** 2 < 1:
                 hit = eye + (image - eye) * k
-                return image - Vec3(0, 1, 0), hit, dst.position
+                h = src.getRelativePoint(render, Point3(*hit))      # та же точка на выходном портале
+                o = render.getRelativePoint(dst, Point3(-h.x, h.y, .03))
+                return image - Vec3(0, 1, 0), hit, Vec3(o.x, o.y, o.z)
         return None
 
     def aim_at(self, target):
@@ -642,8 +725,15 @@ class Guard(Entity):
             self.y = max(0, self.y + self.vy * dt)
             if not self.y:
                 self.vy = 0
+                if self.fragile:                     # отпустили не у самого пола: заваливается
+                    self.fragile = False
+                    self.knock()
         if self.dead:                                # заваливается набок и гаснет
-            self.play('Shutdown')
+            self.thrash = max(0, self.thrash - dt)
+            wild = self.thrash > 0
+            if wild and int(time.time() * 9) % 2:
+                SND['zap'].play()
+            self.animate(dt, wild, 0, wild, wild)
             self.tip = min(1, self.tip + dt * 2.5)
             self.body.rotation_z = 90 * self.tip ** 2
             self.body.y = .35 * self.tip
@@ -652,16 +742,18 @@ class Guard(Entity):
                 flash.enabled = False
             return
         seen, angle, dist = self.sees()
-        if seen and not self.alert:
-            SND['alarm'].play()
+        if seen and not self.was_seen:
+            self.say('active') if VOICE['active'] else SND['alarm'].play()
+        elif self.was_seen and not seen:
+            self.say('search')
+            self.idle = 5.0
+        self.was_seen = seen
+        self.idle -= dt
+        if not seen and self.idle <= 0:
+            self.idle = random.uniform(5, 10)
+            self.say('autosearch')
         self.alert = clamp(self.alert + (dt if seen else -dt * .7), 0, AIM)
         firing = seen and self.alert >= AIM
-        if not seen:
-            self.play('Search', True)
-        elif firing:
-            self.play('Fire', True)
-        else:
-            self.play('Deploy')
         sweep = clamp(angle, -50, 50) if seen else sin(time.time() * 1.3 + self.x) * 40
         self.head.rotation_y = lerp(self.head.rotation_y, sweep, min(1, dt * 6))
         self.dish.rotation_y += dt * (600 if seen else 120)
@@ -671,7 +763,7 @@ class Guard(Entity):
         if self.via:                                 # луч до портала и дальше из второго
             hit, exit_at = self.via
             self.sight.scale_z = (hit - eye).length() - .3
-            end = pos + Vec3(0, 1.2, 0)
+            end = pos + Vec3(0, 1, 0)                 # та же точка, чьё отражение целили: луч без излома
             self.beam2.enabled = True
             self.beam2.position = (exit_at + end) / 2
             self.beam2.scale_z = (end - exit_at).length()
@@ -704,6 +796,7 @@ class Guard(Entity):
             shield = carry and (carry.position - pos).dot(Vec3(to.x, 0, to.z)) > .7
             if not shield:
                 health -= 7
+        self.animate(dt, seen, sweep, shot)
         for side, pod, barrel, flash in self.pods:   # боковые блоки выезжают, стволы отдают назад
             pod.x = lerp(pod.x, side * (.46 if seen else .3), min(1, dt * 8))
             barrel.z = .2 if shot else lerp(barrel.z, .28, min(1, dt * 14))
@@ -720,20 +813,31 @@ def update_guards(dt):
     health = min(100, health + 12 * dt)
     for g in guards:
         if not g.dead:
-            if (g.position - pos).length() < 1.1 and not g.sees()[0]:
-                g.knock()                            # толчок со спины
             for c in cubes:
-                if c is not carry and not c.hang and c.vel.length() > 1 and \
+                if c is not carry and not c.hang and c.vel.length() > 3 and \
                         (Vec2(c.x - g.x, c.z - g.z)).length() < 1.1 and c.y < 2.5:
                     g.knock()
-            if linked():
+            if linked() and g is not grabbed:
                 for src, dst in (portals, portals[::-1]):
                     if src.wall == 'f' and in_oval(src, g.position):
                         g.position = dst.position + dst.forward * .9
                         g.vy = -.1
                         g.knock()
                         break
-        g.tick(dt)
+        if g is grabbed and not g.dead:              # в руках: перед игроком, дрыгается и не стреляет
+            a = radians(yaw)
+            h = camera.world_position + camera.forward * 1.5     # едет за взглядом, в том числе вверх и вниз
+            g.raw = Vec3(h.x, max(pos.y + .7, h.y - .4), h.z)   # середина корпуса, без упора в стену
+            if at_portal(g.raw):                                # у портала стена не держит
+                g.position = g.raw - Vec3(0, .7, 0)
+            else:
+                g.position = Vec3(clamp(h.x, -9.5, 9.5), g.raw.y - .7, clamp(h.z, -9.5, 9.5))
+            g.rotation_y = g.facing = yaw
+            g.vy, g.alert = 0, 0
+            g.sight.enabled = g.beam2.enabled = False
+            g.animate(dt, True, 0, False, True)
+        else:
+            g.tick(dt)
     hurt.alpha = clamp((100 - health) / 110, 0, .85)
     if health <= 0:
         SND['die'].play()
@@ -771,7 +875,7 @@ def load_extra(cfg):
     jumps.clear()
     if high:                                          # высокий зал и панель под потолком
         for name in WALLS:
-            decor.append(wall_quad(name, -10, 10, 6, 11, 0, METAL, (8, 2)))
+            decor.append(wall_quad(name, -10, 10, 6, 11, 0, PLATE, (8, 2)))
         name, u0, u1, y = high
         decor.append(wall_quad(name, u0, u1, y - 1.8, y + 1.8, .004, CERAMIC, ((u1 - u0) / 2, 2)))
     if floor_ok:
@@ -780,6 +884,32 @@ def load_extra(cfg):
         jumps.append((x, z))
         decor.append(box((x, .06, z), (1.6, .12, 1.6), HAZARD))
         decor.append(box((x, .14, z), (1.1, .06, 1.1), col=rgb(255, 120, 60)))
+    global grabbed
+    grabbed = None
+    global screen_z, mover, charge
+    screen_z, mover, charge = cfg.get('screen'), None, 0.0
+    global beam_y
+    beam_y = .5 if cfg.get('mirror') else EYE - .5      # на уровне с отражателем луч идёт через центр куба
+    if screen_z is not None:                          # экран режет только луч, игрок проходит
+        decor.append(Entity(model='quad', position=(0, beam_y, screen_z), scale=(20, .9),
+                            color=color.rgba32(255, 180, 40, 90), double_sided=True))
+    if 'mover' in cfg:
+        name, mid = cfg['mover'][:2]
+        panel = on_wall(name, -MOVER_HALF, MOVER_HALF, ROOM, .006, PH / 2, PH + .3, CERAMIC, color.white, (2, 2))
+        mover = {'cfg': cfg['mover'], 'panel': panel, 'u': mid, 't': 0.0}
+        decor.append(panel)
+    if cfg.get('mirror'):                             # линза на высоте луча и «нос» по направлению
+        for c in cubes:
+            c.mirror = True
+            old = list(c.children)
+            model = load_glb('reflection', 1, c, bottom=False)     # линза смотрит по лучу
+            if model:
+                for glass in model.m.findAllMatches('**/*Glass*'):
+                    glass.removeNode()                             # без материала стекло стало бы белым
+                for e in old:
+                    destroy(e)
+            else:
+                box((0, 0, .5), (.2, .2, .2), col=color.white, parent=c)
     pads.clear(); segments.clear()
     beam, field_z, lit, launch = cfg.get('beam'), cfg.get('field'), False, 0
     for x, z in cfg.get('pads', []):
@@ -788,14 +918,14 @@ def load_extra(cfg):
         decor.append(box((x, .14, z), (1.1, .06, 1.1), col=rgb(80, 200, 255)))
     if beam:
         (ex, ez), (rx, rz) = beam
-        decor.append(box((ex + .15, EYE - .5, ez), (.3, .6, .6), METAL))
-        target = box((rx + .15, EYE - .5, rz), (.3, 1, 1), col=color.red)
+        decor.append(box((ex + .15, beam_y, ez), (.3, .6, .6), METAL))
+        target = box((rx + .15, beam_y, rz), (.3, 1, 1), col=color.red)
         decor.append(target)
-        holder = Entity(position=(rx + .25, EYE - .5, rz), rotation_y=90)
+        holder = Entity(position=(rx + .25, beam_y, rz), rotation_y=90)
         if load_glb('catcher', 1.4, holder, bottom=False):
             target.scale, target.x = (.12, .25, .25), rx + .6
         decor.append(holder)
-        for _ in range(4):
+        for _ in range(6):
             seg = box((0, -9, 0), (.06, .06, .06), col=rgb(255, 70, 70))
             seg.enabled = False
             segments.append(seg)
@@ -812,15 +942,37 @@ def trace_beam():
     global lit
     (ex, ez), (rx, rz) = beam
     *lines, target = segments
-    at, d, hit_target = Vec3(ex + .3, EYE - .5, ez), Vec3(1, 0, 0), False
+    at, d, hit_target = Vec3(ex + .3, beam_y, ez), Vec3(1, 0, 0), False
     for seg in lines:
         seg.enabled = False
+    used = []
     for seg in lines:
         t, name = min(((sign * ROOM - at[axis]) / d[axis], n) for n, (axis, sign, _) in WALLS.items()
                       if d[axis] * sign > .001)
-        end = at + d * t
+        cube, blocked = None, False
+        if screen_z is not None and abs(d.z) > .001 and 0 < (screen_z - at.z) / d.z < t:
+            t, blocked = (screen_z - at.z) / d.z, True
+        for c in cubes:                               # ближайший отражатель на пути
+            if not getattr(c, 'mirror', False) or c in used or abs(c.y - at.y) > .9:
+                continue
+            k = (c.x - at.x) * d.x + (c.z - at.z) * d.z
+            if 0 < k < t and (c.x - at.x - d.x * k) ** 2 + (c.z - at.z - d.z * k) ** 2 < .3:
+                t, cube = k, c
+        end = Vec3(cube.x, at.y, cube.z) if cube else at + d * t
         seg.enabled = True
-        seg.position, seg.scale = (at + end) / 2, (max(.06, abs(end.x - at.x)), .06, max(.06, abs(end.z - at.z)))
+        seg.position = (at + end) / 2
+        seg.rotation_y = degrees(atan2(end.x - at.x, end.z - at.z))
+        seg.scale = (.06, .06, max(.06, (end - at).length()))
+        if cube:
+            used.append(cube)
+            yaw = round(cube.rotation_y / 15) * 15     # шаг 15°, чтобы целиться было легко
+            if cube is not carry:
+                cube.rotation_y = yaw                  # «нос» смотрит ровно туда же, куда луч
+            a = radians(yaw)
+            at, d = end, Vec3(sin(a), 0, cos(a))
+            continue
+        if blocked:
+            break
         if abs(end.x - rx) < .1 and abs(end.z - rz) < 1:
             hit_target = True
             break
@@ -833,8 +985,11 @@ def trace_beam():
         o = render.getRelativePoint(dst, Point3(-loc.x, loc.y, .02))
         v = render.getRelativeVector(dst, PVec3(-dl.x, dl.y, -dl.z))
         at, d = Vec3(o.x, o.y, o.z), Vec3(v.x, v.y, v.z)
-    target.color = color.green if hit_target else color.red
-    lit = hit_target
+    global charge
+    if hit_target and mover:
+        charge = 3.0                                  # приёмник держит заряд 3 с
+    lit = hit_target or charge > 0
+    target.color = color.green if lit else color.red
 
 
 # ── прогресс и лучшее время ──
@@ -911,18 +1066,39 @@ if os.path.exists(sheet):
     COLORS = tuple(rgb(*im.getpixel((x + 64, 64))) for x in (256, 514))
 
 
+RINGS = []                                           # анимация: 8×4 кадра на цвет
+for _name in ('blue', 'orange'):
+    _file = os.path.join(HERE, 'textures', f'portal_{_name}.png')
+    if os.path.exists(_file):
+        RINGS.append(Texture(Image.open(_file).convert('RGBA')))
+
+
+def animate_portals():
+    for i, p in enumerate(portals):
+        if p.ring:
+            f = int(time.time() * 20 + i * 13) % 32
+            p.ring.texture_offset = Vec2(f % 8 / 8, 1 - (f // 8 + 1) / 4)
+
+
 class Portal(Entity):
     def __init__(self, i):
         super().__init__()
-        self.wall, self.u = None, 0
+        self.wall, self.u, self.stick = None, 0, None
         self.vis = Entity(parent=self)               # только это растёт при открытии, сам портал без масштаба
-        Entity(parent=self.vis, model='quad', scale=(PW * 1.38, PH * 1.3), z=.006, texture=GLOW_RING,
-               color=COLORS[i], double_sided=True)
         self.surface = Entity(parent=self.vis, model=oval(), scale=(PW, PH), z=.012, double_sided=True)
         self.surface.setShaderOff(1)
         self.surface.hide(BitMask32(0b110))
         self.rim = Entity(parent=self.vis, model=oval(.485, .53), scale=(PW, PH), z=.022,
                           color=COLORS[i], double_sided=True)
+        self.ring = None
+        if len(RINGS) == 2:                          # живое кольцо вместо свечения и плоского ободка
+            self.rim.enabled = False
+            self.ring = Entity(parent=self.vis, model='quad', scale=(PW * 1.35, PH * 1.35), z=.025,
+                               texture=RINGS[i], color=color.white, double_sided=True)
+            self.ring.texture_scale = Vec2(1 / 8, 1 / 4)
+        else:
+            Entity(parent=self.vis, model='quad', scale=(PW * 1.38, PH * 1.3), z=.006, texture=GLOW_RING,
+                   color=COLORS[i], double_sided=True)
         self.enabled = False
 
 
@@ -1010,6 +1186,9 @@ def shoot(i):
         zone, y = (high[1], high[2]), high[3]
     elif not -.5 < hit.y < 4.5:
         zone = None
+    on_mover = mover and name == mover['cfg'][0] and abs(u - mover['u']) <= MOVER_HALF
+    if on_mover:
+        zone, y = (mover['u'] - MOVER_HALF, mover['u'] + MOVER_HALF), PH / 2
     if zone is None:
         return SND['fail'].play()
     u = clamp(u, zone[0] + PW / 2 + .15, zone[1] - PW / 2 - .15)
@@ -1018,12 +1197,14 @@ def shoot(i):
     pos3 = [0, y, 0]
     pos3[axis], pos3[2 - axis] = sign * (ROOM - .01), u
     place(i, name, u, Vec3(*pos3), (0, rot, 0))
+    if on_mover:
+        portals[i].stick = u - mover['u']
 
 
 def place(i, wall, u, at, rotation):
     global recoil
     p = portals[i]
-    p.wall, p.u, p.enabled = wall, u, True
+    p.wall, p.u, p.enabled, p.stick = wall, u, True, None
     p.position, p.rotation = at, Vec3(*rotation)
     p.vis.scale, recoil = .1, 1
     for g in glow:
@@ -1057,8 +1238,12 @@ msg = Text(text='', origin=(0, 0), y=.42, scale=1.1)
 START = Vec3(0, 0, -7)
 pos, yaw, pitch, vy = Vec3(*START), 0.0, 0.0, 0.0
 carry, pressed, won = None, False, False
+grabbed = None
 last_touch, buttons = None, []
 pad = um.touch_controls() if um else None
+
+
+last_exit = None
 
 
 def through(point, reach, depth):
@@ -1075,6 +1260,38 @@ def through(point, reach, depth):
             out = render.getRelativePoint(dst, Point3(-loc.x, loc.y, max(depth, -loc.z)))
             return Vec3(out.x, out.y, out.z)
     return None
+
+
+ghost, ghost_of = None, None
+
+
+def at_portal(point):
+    """Связанный портал, в проём которого сейчас просунута точка (или почти просунута)."""
+    if linked():
+        for src, dst in (portals, portals[::-1]):
+            loc = src.getRelativePoint(render, Point3(*point))
+            if abs(loc.x) < PW / 2 and abs(loc.y) < PH / 2 and -2 < loc.z < .9:
+                return src, dst
+    return None
+
+
+def update_ghost():
+    """Предмет в руках у портала, как у дырки: второй его экземпляр выглядывает из другого портала."""
+    global ghost, ghost_of
+    item = carry or grabbed
+    pair = item and at_portal(item.position + Vec3(0, .7 if item is grabbed else 0, 0))
+    if ghost and (not pair or item is not ghost_of):
+        ghost.removeNode()
+        ghost, ghost_of = None, None
+    if not pair:
+        return
+    if not ghost:
+        ghost, ghost_of = render.attachNewNode('ghost'), item
+        item.instanceTo(ghost)                       # тот же самый объект, вместе с анимацией
+    src, dst = pair
+    back = Mat4(src.getMat(render))
+    back.invertInPlace()
+    ghost.setMat(back * Mat4.rotateMat(180, Vec3(0, 1, 0)) * dst.getMat(render))
 
 
 def fly_cells(dt):
@@ -1142,10 +1359,29 @@ def use():
             SND['warp'].play()
         else:
             carry.position = Vec3(clamp(p.x, -9.5, 9.5), drop_y, clamp(p.z, -9.5, 9.5))
-        carry.vel = last_exit.forward * 6 if out else Vec3(hvel.x, vy, hvel.z) + f * 1.5   # бросок: груз летит с твоей скоростью
+        carry.vel = last_exit.forward * 6 if out and last_exit else Vec3(hvel.x, vy, hvel.z) + f * 1.5   # бросок: груз летит с твоей скоростью
         carry = None
     else:
+        global grabbed
+        if grabbed:                                  # поставить на ноги там, куда смотришь
+            g, grabbed = grabbed, None
+            out = through(g.raw, .5, .8)             # отпустил у портала: выходит из второго
+            if out:
+                g.position = Vec3(out.x, max(0, out.y - .7), out.z)
+                g.facing = g.rotation_y = last_exit.rotation_y if last_exit else g.facing
+                SND['warp'].play()
+                g.knock()                            # пролетела сквозь портал: отключается
+            g.fragile = g.y > .25                    # чтобы поставить целой, смотри чуть вниз
+            g.vy, g.sight.enabled = -.1, True
+            SND['press'].play()
+            return
         near = [c for c in cubes if distance(pos, Vec3(c.x, 0, c.z)) < 2]
+        close = [g for g in guards if not g.dead and distance(pos, g.position) < 2.2]
+        if not near and close:
+            grabbed = close[0]
+            grabbed.say('active')
+            SND['press'].play()
+            return
         if near:
             carry = near[0]
             SND['press'].play()
@@ -1341,6 +1577,12 @@ def pick(n):
     restart(n)
 
 
+def open_maps():
+    import sys
+    save()
+    os.execv(sys.executable, [sys.executable, os.path.join(HERE, 'portal_maps.py')])
+
+
 def toggle_menu():
     if menu.enabled:
         menu.enabled = False
@@ -1354,11 +1596,15 @@ def toggle_menu():
     for i, lv in enumerate(LEVELS):
         best = progress['best'].get(str(i))
         b = Button(parent=menu, text=f'{i + 1}. {lv[0]}' + (f'  {best:.0f} с' if best else ''),
-                   scale=(.6, .065), x=-.31 if i < 7 else .31, y=.3 - i % 7 * .072, color=color.rgba32(40, 46, 60, 235))
+                   scale=(.6, .05), x=-.31 if i < 10 else .31, y=.3 - i % 10 * .056, color=color.rgba32(40, 46, 60, 235))
         b.on_click = Func(pick, i)
-    b = Button(parent=menu, text='Редактор уровня', scale=(.6, .065), x=.31, y=.3 - len(LEVELS) % 7 * .072,
+    b = Button(parent=menu, text='Редактор уровня', scale=(.6, .05), x=.31, y=.3 - len(LEVELS) % 10 * .056,
                color=color.rgba32(120, 70, 20, 235))
     b.on_click = start_editor
+    if os.path.isdir(os.path.join(HERE, 'maps')):
+        b = Button(parent=menu, text='Карты Portal', scale=(.6, .065), x=.31, y=.3 - (len(LEVELS) % 7 + 1) * .072,
+                   color=color.rgba32(30, 90, 120, 235))
+        b.on_click = open_maps
 
 
 def sparks(p, col):
@@ -1664,7 +1910,11 @@ def update():
     preview.enabled = editing
     if editing:
         return update_editor(dt)
+    update_movers(dt)
+    animate_portals()
     if beam:
+        global charge
+        charge = max(0, charge - dt)
         trace_beam()
     global pitch, align, shake
     look()
@@ -1686,11 +1936,12 @@ def update():
 
     if carry:
         held = camera.world_position + camera.forward * 1.3 + Vec3(0, -.45, 0)
-        carry.position = through(held, 0, 0) or held   # продетый груз виден по ту сторону
+        carry.position = held                        # не телепортируется: дальняя часть видна из второго портала
         carry.rotation_y = yaw
     fly_cells(dt)
     if not won:
         update_guards(dt)
+    update_ghost()
     done = 0
     for p in plates:
         on = any(c is not carry and distance(c.position, Vec3(p.x, .5, p.z)) < 1 for c in cubes)
@@ -1736,6 +1987,10 @@ def update():
         hint = f'дозорных: {left}. Зайди со спины, брось груз или открой портал под ним'
     if beam and not pressed:
         hint = 'проведи луч в приёмник через порталы'
+    if mover and not pressed:
+        hint = 'поставь портал на ездящую панель и лови момент'
+    elif screen_z is not None and not pressed:
+        hint = 'экран режет луч: поверни его кубом (E) в портал'
     elif pads and not pressed:
         hint = 'батут перенесёт через пропасть'
     if high and pos.z < PIT:

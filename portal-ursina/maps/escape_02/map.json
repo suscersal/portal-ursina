@@ -1,0 +1,305 @@
+{
+ "spawn": [
+  183.607,
+  -45.05,
+  56.262
+ ],
+ "parts": [
+  {
+   "model": "building_template_building_trainstation_window001b",
+   "texture": "building_template_building_trainstation_window001b.jpg"
+  },
+  {
+   "model": "concrete_concrete_bts_ceiling002a",
+   "texture": "concrete_concrete_bts_ceiling002a.jpg"
+  },
+  {
+   "model": "concrete_concrete_bts_floor002a",
+   "texture": "concrete_concrete_bts_floor002a.jpg"
+  },
+  {
+   "model": "concrete_concrete_bts_modular_wall001a",
+   "texture": "concrete_concrete_bts_modular_wall001a.jpg"
+  },
+  {
+   "model": "concrete_concrete_bts_modular_wall001b",
+   "texture": "concrete_concrete_bts_modular_wall001b.jpg"
+  },
+  {
+   "model": "concrete_concrete_bts_modular_wall001c",
+   "texture": "concrete_concrete_bts_modular_wall001c.jpg"
+  },
+  {
+   "model": "concrete_concrete_modular_wall001b",
+   "texture": "concrete_concrete_modular_wall001b.jpg"
+  },
+  {
+   "model": "concrete_concretefloor015a",
+   "texture": "concrete_concretefloor015a.jpg"
+  },
+  {
+   "model": "concrete_concretefloor033b",
+   "texture": "concrete_concretefloor033b.jpg"
+  },
+  {
+   "model": "concrete_concretefloor033c",
+   "texture": "concrete_concretefloor033c.jpg"
+  },
+  {
+   "model": "concrete_concretefloor033o",
+   "texture": "concrete_concretefloor033o.jpg"
+  },
+  {
+   "model": "concrete_concretefloor033y",
+   "texture": "concrete_concretefloor033y.jpg"
+  },
+  {
+   "model": "concrete_concretefloor039a_cheap",
+   "texture": "concrete_concretefloor039a_cheap.jpg"
+  },
+  {
+   "model": "concrete_concretewall041d",
+   "texture": "concrete_concretewall041d.jpg"
+  },
+  {
+   "model": "concrete_concretewall064c",
+   "texture": "concrete_concretewall064c.jpg"
+  },
+  {
+   "model": "concrete_observationwall_001a",
+   "texture": "concrete_observationwall_001a.jpg"
+  },
+  {
+   "model": "concrete_observationwall_001b",
+   "texture": "concrete_observationwall_001b.jpg"
+  },
+  {
+   "model": "dev_dev_hazzardstripe01a",
+   "texture": "dev_dev_hazzardstripe01a.jpg"
+  },
+  {
+   "model": "dev_dev_lowermetaldoor02a",
+   "texture": "dev_dev_lowermetaldoor02a.jpg"
+  },
+  {
+   "model": "glass_glasswindow_frosted_003",
+   "texture": "glass_glasswindow_frosted_003.jpg"
+  },
+  {
+   "model": "glass_glasswindow_frosted_break001a",
+   "texture": "glass_glasswindow_frosted_break001a.jpg"
+  },
+  {
+   "model": "lights_light_orange001",
+   "texture": "lights_light_orange001.jpg"
+  },
+  {
+   "model": "lights_white005",
+   "texture": "lights_white005.jpg"
+  },
+  {
+   "model": "lights_white008",
+   "texture": "lights_white008.jpg"
+  },
+  {
+   "model": "lights_white009",
+   "texture": "lights_white009.jpg"
+  },
+  {
+   "model": "maps_escape_02_nature_red_grass_wvt_patch",
+   "texture": null
+  },
+  {
+   "model": "metal_citadel_metalwall074a",
+   "texture": "metal_citadel_metalwall074a.jpg"
+  },
+  {
+   "model": "metal_metalbeam_bts_001a",
+   "texture": "metal_metalbeam_bts_001a.jpg"
+  },
+  {
+   "model": "metal_metaldoor_white01",
+   "texture": "metal_metaldoor_white01.jpg"
+  },
+  {
+   "model": "metal_metalduct_bts_001",
+   "texture": "metal_metalduct_bts_001.jpg"
+  },
+  {
+   "model": "metal_metalfloor_bts_001b",
+   "texture": "metal_metalfloor_bts_001b.jpg"
+  },
+  {
+   "model": "metal_metalgrate013a2",
+   "texture": "metal_metalgrate013a2.jpg"
+  },
+  {
+   "model": "metal_metalgrate018",
+   "texture": "metal_metalgrate018.jpg"
+  },
+  {
+   "model": "metal_metalhull002a",
+   "texture": "metal_metalhull002a.jpg"
+  },
+  {
+   "model": "metal_metalhull003a",
+   "texture": "metal_metalhull003a.jpg"
+  },
+  {
+   "model": "metal_metalhull011f",
+   "texture": "metal_metalhull011f.jpg"
+  },
+  {
+   "model": "metal_metalpipe001a",
+   "texture": "metal_metalpipe001a.jpg"
+  },
+  {
+   "model": "metal_metalstair004a",
+   "texture": "metal_metalstair004a.jpg"
+  },
+  {
+   "model": "metal_metaltruss017a",
+   "texture": "metal_metaltruss017a.jpg"
+  },
+  {
+   "model": "metal_metalvent001a",
+   "texture": "metal_metalvent001a.jpg"
+  },
+  {
+   "model": "metal_metalwall006b",
+   "texture": "metal_metalwall006b.jpg"
+  },
+  {
+   "model": "metal_metalwall048b",
+   "texture": "metal_metalwall048b.jpg"
+  },
+  {
+   "model": "metal_metalwall048e",
+   "texture": "metal_metalwall048e.jpg"
+  },
+  {
+   "model": "metal_metalwall061f",
+   "texture": "metal_metalwall061f.jpg"
+  },
+  {
+   "model": "metal_metalwall_bts_005a",
+   "texture": "metal_metalwall_bts_005a.jpg"
+  },
+  {
+   "model": "metal_metalwall_bts_006a",
+   "texture": "metal_metalwall_bts_006a.jpg"
+  },
+  {
+   "model": "metal_metalwall_bts_006a_gradient",
+   "texture": "metal_metalwall_bts_006a_gradient.jpg"
+  },
+  {
+   "model": "metal_metalwall_bts_006b",
+   "texture": "metal_metalwall_bts_006b.jpg"
+  },
+  {
+   "model": "metal_metalwall_bts_006b_gradient",
+   "texture": "metal_metalwall_bts_006b_gradient.jpg"
+  },
+  {
+   "model": "metal_metalwall_bts_006c_gradient",
+   "texture": "metal_metalwall_bts_006c_gradient.jpg"
+  },
+  {
+   "model": "nature_escape_vista_01",
+   "texture": "nature_escape_vista_01.jpg"
+  },
+  {
+   "model": "nature_escape_vista_02",
+   "texture": "nature_escape_vista_02.jpg"
+  },
+  {
+   "model": "nature_grassfloor002a",
+   "texture": "nature_grassfloor002a.jpg"
+  },
+  {
+   "model": "nature_hazard_liquid",
+   "texture": "nature_hazard_liquid.jpg"
+  },
+  {
+   "model": "nature_mudfloor004bs",
+   "texture": "nature_mudfloor004bs.jpg"
+  },
+  {
+   "model": "plaster_plasterceiling003a",
+   "texture": "plaster_plasterceiling003a.jpg"
+  },
+  {
+   "model": "plaster_plasterwall005a",
+   "texture": "plaster_plasterwall005a.jpg"
+  },
+  {
+   "model": "plastic_plastic_light002a",
+   "texture": "plastic_plastic_light002a.jpg"
+  },
+  {
+   "model": "plastic_plastic_light002b",
+   "texture": "plastic_plastic_light002b.jpg"
+  },
+  {
+   "model": "plastic_plastic_light002c",
+   "texture": "plastic_plastic_light002c.jpg"
+  },
+  {
+   "model": "plastic_plasticwall001a",
+   "texture": "plastic_plasticwall001a.jpg"
+  },
+  {
+   "model": "plastic_plasticwall001b",
+   "texture": "plastic_plasticwall001b.jpg"
+  },
+  {
+   "model": "plastic_plasticwall002a",
+   "texture": "plastic_plasticwall002a.jpg"
+  },
+  {
+   "model": "plastic_plasticwall004a",
+   "texture": "plastic_plasticwall004a.jpg"
+  },
+  {
+   "model": "props_signstreet001a",
+   "texture": "props_signstreet001a.jpg"
+  },
+  {
+   "model": "props_signstreet004a",
+   "texture": "props_signstreet004a.jpg"
+  },
+  {
+   "model": "signage_signage_doorstate",
+   "texture": "signage_signage_doorstate.jpg"
+  },
+  {
+   "model": "slides_slide1",
+   "texture": "slides_slide1.jpg"
+  },
+  {
+   "model": "tile_observation_tilefloor001a",
+   "texture": "tile_observation_tilefloor001a.jpg"
+  },
+  {
+   "model": "tile_observation_tilefloor002a",
+   "texture": "tile_observation_tilefloor002a.jpg"
+  },
+  {
+   "model": "tile_observation_tilefloor003a",
+   "texture": "tile_observation_tilefloor003a.jpg"
+  },
+  {
+   "model": "tile_observation_tilefloor004a",
+   "texture": "tile_observation_tilefloor004a.jpg"
+  },
+  {
+   "model": "tile_observation_tilestair001a",
+   "texture": "tile_observation_tilestair001a.jpg"
+  },
+  {
+   "model": "wood_wooddoor019a",
+   "texture": "wood_wooddoor019a.jpg"
+  }
+ ]
+}

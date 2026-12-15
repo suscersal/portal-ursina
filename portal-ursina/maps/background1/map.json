@@ -1,0 +1,121 @@
+{
+ "spawn": [
+  -41.559,
+  13.07,
+  -13.658
+ ],
+ "parts": [
+  {
+   "model": "concrete_concrete_modular_floor001a",
+   "texture": "concrete_concrete_modular_floor001a.jpg"
+  },
+  {
+   "model": "concrete_concrete_modular_floor001b",
+   "texture": "concrete_concrete_modular_floor001b.jpg"
+  },
+  {
+   "model": "concrete_concrete_modular_floor001c",
+   "texture": "concrete_concrete_modular_floor001c.jpg"
+  },
+  {
+   "model": "concrete_concrete_modular_wall001a",
+   "texture": "concrete_concrete_modular_wall001a.jpg"
+  },
+  {
+   "model": "concrete_concrete_modular_wall001d",
+   "texture": "concrete_concrete_modular_wall001d.jpg"
+  },
+  {
+   "model": "concrete_concrete_modular_wall001e",
+   "texture": "concrete_concrete_modular_wall001e.jpg"
+  },
+  {
+   "model": "glass_glasswindow_frosted",
+   "texture": "glass_glasswindow_frosted.jpg"
+  },
+  {
+   "model": "glass_glasswindow_frosted_002",
+   "texture": "glass_glasswindow_frosted_002.jpg"
+  },
+  {
+   "model": "lights_light_orange001",
+   "texture": "lights_light_orange001.jpg"
+  },
+  {
+   "model": "lights_light_recessedcool002",
+   "texture": "lights_light_recessedcool002.jpg"
+  },
+  {
+   "model": "metal_metal_lift001",
+   "texture": "metal_metal_lift001.jpg"
+  },
+  {
+   "model": "metal_metalgrate018",
+   "texture": "metal_metalgrate018.jpg"
+  },
+  {
+   "model": "metal_metalgrate018b",
+   "texture": "metal_metalgrate018b.jpg"
+  },
+  {
+   "model": "metal_metalhull003a",
+   "texture": "metal_metalhull003a.jpg"
+  },
+  {
+   "model": "metal_metalhull013a",
+   "texture": "metal_metalhull013a.jpg"
+  },
+  {
+   "model": "metal_metalwall048b",
+   "texture": "metal_metalwall048b.jpg"
+  },
+  {
+   "model": "metal_metalwall048c",
+   "texture": "metal_metalwall048c.jpg"
+  },
+  {
+   "model": "metal_metalwall048c_gradient",
+   "texture": "metal_metalwall048c_gradient.jpg"
+  },
+  {
+   "model": "metal_metalwall061f",
+   "texture": "metal_metalwall061f.jpg"
+  },
+  {
+   "model": "models_props_trainstation_trainstation_clock_glass001",
+   "texture": "models_props_trainstation_trainstation_clock_glass001.jpg"
+  },
+  {
+   "model": "plastic_plasticwall001a",
+   "texture": "plastic_plasticwall001a.jpg"
+  },
+  {
+   "model": "plastic_plasticwall004a",
+   "texture": "plastic_plasticwall004a.jpg"
+  },
+  {
+   "model": "signage_clock_clock_centiseconds",
+   "texture": "signage_clock_clock_centiseconds.jpg"
+  },
+  {
+   "model": "signage_clock_clock_dots",
+   "texture": "signage_clock_clock_dots.jpg"
+  },
+  {
+   "model": "signage_clock_clock_milliseconds",
+   "texture": "signage_clock_clock_milliseconds.jpg"
+  },
+  {
+   "model": "signage_clock_clock_minutes",
+   "texture": "signage_clock_clock_minutes.jpg"
+  },
+  {
+   "model": "signage_clock_clock_seconds",
+   "texture": "signage_clock_clock_seconds.jpg"
+  },
+  {
+   "model": "signage_hazard_orange_03b",
+   "texture": "signage_hazard_orange_03b.jpg"
+  }
+ ]
+}

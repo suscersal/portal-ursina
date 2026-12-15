@@ -1,0 +1,29 @@
+{
+ "spawn": [
+  56.476,
+  1.542,
+  2.872
+ ],
+ "parts": [
+  {
+   "model": "concrete_observationwall_001a",
+   "texture": "concrete_observationwall_001a.jpg"
+  },
+  {
+   "model": "concrete_observationwall_001b",
+   "texture": "concrete_observationwall_001b.jpg"
+  },
+  {
+   "model": "plastic_plastic_light002a",
+   "texture": "plastic_plastic_light002a.jpg"
+  },
+  {
+   "model": "plastic_plasticwall002a",
+   "texture": "plastic_plasticwall002a.jpg"
+  },
+  {
+   "model": "tile_observation_tilefloor001a",
+   "texture": "tile_observation_tilefloor001a.jpg"
+  }
+ ]
+}

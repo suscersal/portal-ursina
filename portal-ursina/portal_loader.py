@@ -1,24 +1,85 @@
-"""Карты Portal в Ursina: чанки + стриминг коллизии (быстро на телефоне).
-    from portal_loader import load_portal_map, list_maps
-    world, spawn = load_portal_map('testchmb_a_00')
-    ...каждый кадр:  world.stream(player_pos)
+"""Карты Portal в Ursina: чанки, lightmap, прозрачность, брашевые сущности, быстрая коллизия.
 
-Геометрия режется на кубы CHUNK м: камера отсекает невидимые (frustum culling), далёкие прячутся,
-а mesh-коллайдеры строятся только рядом с игроком. Разбор OBJ кэшируется в maps/<имя>/chunks.pkl.
+    from portal_loader import load_portal_map, list_maps, cast
+    world, spawn = load_portal_map('testchmb_a_07')
+    каждый кадр:   world.stream(pos)  и  world.tick(pos, dt)
+    столкновения:  cast(world, origin, direction, dist) -> None | Hit(point, normal, distance)
+
+    world.entities            все сущности карты (dict: classname, targetname, pos, rot, model, kv, ...)
+    world.by_class['prop_portal']   то же по classname
+    world.brush_entities[N]   Entity брашевой сущности (.src - её dict); func_door* открываются при приближении
+    world.show_markers(True)  цветные кубы на интересных сущностях (отладка)
+    world.props_by_name['elev_doors'][0].play('open')   пропсы из models/*.glb (нужен models.json от конвертера)
+
+Что делает:
+  * геометрия режется на чанки CHUNK м: камера отсекает невидимые, далёкие (> VIEW) скрываются;
+  * коллизия строится лениво мелкими ячейками CELL м только рядом с игроком;
+  * cast() - КОРОТКИЙ отрезок вместо бесконечного луча ursina.raycast (тот давал ~1 мс на луч и валил FPS);
+  * разбор OBJ кэшируется в maps/<имя>/chunks.pkl.
+lightmaps=False - без lightmap-шейдера (если картинка розовая/чёрная).
 """
+import builtins
 import json
 import pickle
 import time as _t
+from array import array
+from math import floor, cos, sin, radians
 from pathlib import Path
-from ursina import Entity, Texture, Mesh, color
+from panda3d.core import (BitMask32, CollisionHandlerQueue, CollisionNode, CollisionPolygon,
+                          CollisionSegment, CollisionTraverser, Point3, TransparencyAttrib)
+from ursina import Entity, Mesh, Texture, Shader, Vec3, Vec4, color
 
-CHUNK = 20.0                 # размер чанка, м
-VIEW = 170.0                 # дальше этого чанки скрываются
-COL_R = 30.0                 # коллизия строится в этом радиусе
-COL_KEEP = COL_R + 20.0      # ...и снимается дальше этого
-SKIP = ('refract', 'glasswindow', 'clock_glass')                             # стекло с шейдером — не рисуем
-NO_COLLIDE = ('glass', 'lights_', 'signage_', 'clock', 'dev_reflectivity')   # декор без коллизии
-CACHE_VER = 2
+CHUNK = 20.0                 # размер чанка рендера, м
+VIEW = 170.0                 # дальше чанки скрываются
+CELL = 4.0                   # размер ячейки коллизии, м
+COL_R = 9.0                  # коллизия строится в этом радиусе от игрока
+COL_KEEP = 16.0              # ...и снимается дальше этого
+UNIT = 0.03                  # м на единицу Source (= --scale конвертера; для speed/lip дверей)
+MASK = BitMask32.bit(5)      # маска коллизии карты
+NO_COLLIDE = ('lights_', 'signage_', 'clock', 'dev_', 'effects_', 'sprites', 'tools')
+SOLID_BRUSH = ('func_brush', 'func_tracktrain', 'func_breakable_surf', 'func_breakable')              # двери проходимы: логики открытия нет
+MARKER_CLASSES = ('info_player', 'weapon_', 'prop_portal', 'prop_dynamic', 'prop_physics', 'prop_floor',
+                  'prop_button', 'prop_weighted', 'prop_testchamber', 'prop_laser', 'prop_energy',
+                  'prop_tractor', 'prop_wall', 'prop_under', 'npc_', 'item_', 'env_portal', 'point_laser')
+BOTH_SIDES = True            # стекло/окна: коллизия с обеих сторон (это тонкие плоскости)
+PROP_YAW_FIX = 0.0           # если модели-пропсы повёрнуты неверно - поправка в градусах к повороту по Y
+PROP_R = 60.0                # пропсы создаются/показываются в этом радиусе от игрока
+CACHE_VER = 4
+
+_VERT = '''
+#version 140
+uniform mat4 p3d_ModelViewProjectionMatrix;
+in vec4 p3d_Vertex;
+in vec2 p3d_MultiTexCoord0;
+in vec4 p3d_Color;
+out vec2 uv;
+out vec2 uv2;
+void main() {
+    gl_Position = p3d_ModelViewProjectionMatrix * p3d_Vertex;
+    uv = p3d_MultiTexCoord0;
+    uv2 = p3d_Color.rg;
+}
+'''
+_FRAG = '''
+#version 140
+uniform sampler2D p3d_Texture0;
+uniform sampler2D lightmap;
+uniform float use_lm;
+uniform float has_tex;
+uniform float alpha_cut;
+uniform vec4 flat_color;
+in vec2 uv;
+in vec2 uv2;
+out vec4 fragColor;
+void main() {
+    vec4 c = has_tex > 0.5 ? texture(p3d_Texture0, uv) : flat_color;
+    if (c.a < alpha_cut) discard;
+    vec3 l = use_lm > 0.5 ? texture(lightmap, uv2).rgb * 2.0 : vec3(1.0);
+    fragColor = vec4(c.rgb * l, c.a);
+}
+'''
+_SHADER = None
+_WHITE = None
 _tex = {}
 
 
@@ -27,65 +88,104 @@ def list_maps(root=None):
     return sorted(p.parent.name for p in (root / 'maps').glob('*/map.json'))
 
 
-def _texture(root, name):
-    if name not in _tex:
-        _tex[name] = Texture(root / 'textures' / name)
-    return _tex[name]
+# ───────────────────────── быстрые столкновения ─────────────────────────
+class Hit:
+    __slots__ = ('point', 'normal', 'distance')
 
 
+_caster = None
+
+
+def cast(world, origin, direction, dist):
+    """Отрезок origin -> origin+direction*dist по коллизии карты. direction - единичный."""
+    global _caster
+    if _caster is None:
+        seg = CollisionSegment()
+        node = CollisionNode('seg')
+        node.addSolid(seg)
+        node.setFromCollideMask(MASK)
+        node.setIntoCollideMask(BitMask32.allOff())
+        trav, q = CollisionTraverser(), CollisionHandlerQueue()
+        trav.addCollider(builtins.render.attachNewNode(node), q)
+        _caster = (seg, trav, q)
+    seg, trav, q = _caster
+    seg.setPointA(Point3(origin[0], origin[1], origin[2]))
+    seg.setPointB(Point3(origin[0] + direction[0] * dist, origin[1] + direction[1] * dist,
+                         origin[2] + direction[2] * dist))
+    trav.traverse(world)
+    if not q.getNumEntries():
+        return None
+    q.sortEntries()
+    e = q.getEntry(0)
+    p, n = e.getSurfacePoint(builtins.render), e.getSurfaceNormal(builtins.render)
+    h = Hit()
+    h.point, h.normal = Vec3(p[0], p[1], p[2]), Vec3(n[0], n[1], n[2])
+    h.distance = (h.point - Vec3(origin[0], origin[1], origin[2])).length()
+    return h
+
+
+# ───────────────────────── разбор и кэш ─────────────────────────
 def _parse(path):
-    """OBJ -> список треугольников [(v0, v1, v2, uv0, uv1, uv2)]. Обмотка обратная: коллизия Panda односторонняя,
-    а грани в этих OBJ смотрят внутрь (рисуем двусторонне, так что на вид это не влияет)."""
-    V, T, tris = [], [], []
+    """OBJ -> (треугольники [((v,uv)*3)], lightmap-uv по вершинам). v в порядке OBJ."""
+    V, LM, T, tris = [], [], [], []
     for line in Path(path).read_text().splitlines():
-        if line.startswith('v '):
-            x, y, z = line.split()[1:4]
-            V.append((float(x), float(y), float(z)))
-        elif line.startswith('vt '):
-            u, v = line.split()[1:3]
-            T.append((float(u), float(v)))
-        elif line.startswith('f '):
+        c = line[:2]
+        if c == 'v ':
+            a = line.split()
+            V.append((float(a[1]), float(a[2]), float(a[3])))
+            LM.append((float(a[4]), float(a[5])) if len(a) >= 6 else None)
+        elif c == 'vt':
+            a = line.split()
+            T.append((float(a[1]), float(a[2])))
+        elif c == 'f ':
             idx = []
             for t in line.split()[1:]:
                 p = t.split('/')
-                idx.append((V[int(p[0]) - 1], T[int(p[1]) - 1] if len(p) > 1 and p[1] else (0.0, 0.0)))
+                vi = int(p[0]) - 1
+                idx.append((vi, int(p[1]) - 1 if len(p) > 1 and p[1] else vi))
             for i in range(1, len(idx) - 1):
-                a, b, c = idx[0], idx[i + 1], idx[i]                 # обратный порядок
-                tris.append((a[0], b[0], c[0], a[1], b[1], c[1]))
-    return tris
+                tris.append((idx[0], idx[i], idx[i + 1]))
+    return V, LM, T, tris
 
 
-def _build_cells(d, meta):
-    """{(cx,cy,cz): [(texture|None, solid, verts, uvs)]} + bbox каждого чанка."""
-    cells = {}
-    for p in meta['parts']:
-        m, tex = p['model'], p['texture']
-        if any(s in m for s in SKIP) or 'refract' in (tex or ''):
-            continue
-        solid = bool(tex) and not any(s in m for s in NO_COLLIDE)
-        buckets = {}
-        for t in _parse(d / f'{m}.obj'):
-            cx = (t[0][0] + t[1][0] + t[2][0]) / 3
-            cy = (t[0][1] + t[1][1] + t[2][1]) / 3
-            cz = (t[0][2] + t[1][2] + t[2][2]) / 3
-            key = (int(cx // CHUNK), int(cy // CHUNK), int(cz // CHUNK))
-            b = buckets.setdefault(key, ([], []))
-            b[0].extend(t[:3])
-            b[1].extend(t[3:])
-        for key, (verts, uvs) in buckets.items():
-            cells.setdefault(key, []).append((tex, solid, verts, uvs))
-    out = []
-    for key, parts in cells.items():
-        xs = [v[0] for _, _, vs, _ in parts for v in vs]
-        ys = [v[1] for _, _, vs, _ in parts for v in vs]
-        zs = [v[2] for _, _, vs, _ in parts for v in vs]
-        out.append(((min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs)), parts))
-    return out
+def _add_part(p, solid, groups, coll, cell_of=None):
+    """Раскладывает части по группам рендера и ячейкам коллизии. cell_of=None - без разбиения на чанки."""
+    V, LM, T, tris = _parse(p['_path'])
+    if not tris:
+        return
+    use_lm = LM[0] is not None
+    for (a, ta), (b, tb), (c, tc) in tris:
+        va, vb, vc = V[a], V[b], V[c]
+        cx, cy, cz = ((va[0] + vb[0] + vc[0]) / 3, (va[1] + vb[1] + vc[1]) / 3, (va[2] + vb[2] + vc[2]) / 3)
+        key = (int(floor(cx / CHUNK)), int(floor(cy / CHUNK)), int(floor(cz / CHUNK))) if cell_of else (0, 0, 0)
+        g = groups.setdefault((key, p['texture'], p['alpha'], use_lm), (array('f'), array('f'), array('f')))
+        for v in (va, vb, vc):
+            g[0].extend(v)
+        for t in (T[ta], T[tb], T[tc]) if T else ((0.0, 0.0),) * 3:
+            g[1].extend(t)
+        if use_lm:
+            for i in (a, b, c):
+                g[2].extend(LM[i])
+        if solid:
+            ck = (int(floor(cx / CELL)), int(floor(cy / CELL)), int(floor(cz / CELL)))
+            arr = coll.get(ck)
+            if arr is None:
+                arr = coll[ck] = array('f')
+            for v in (va, vb, vc):
+                arr.extend(v)
+            if BOTH_SIDES and p['alpha'] in ('glass', 'blend'):          # обратная сторона
+                for v in (va, vc, vb):
+                    arr.extend(v)
 
 
-def _cells(d, meta):
+def _is_solid(p):
+    m = p['model'].split('/')[-1]
+    return not any(s in m for s in NO_COLLIDE) and (bool(p['texture']) or p.get('alpha') == 'glass')
+
+
+def _world_data(d, meta):
     cache = d / 'chunks.pkl'
-    stamp = (CACHE_VER, CHUNK, (d / 'map.json').stat().st_mtime)
+    stamp = (CACHE_VER, CHUNK, CELL, (d / 'map.json').stat().st_mtime)
     try:
         with open(cache, 'rb') as fh:
             st, data = pickle.load(fh)
@@ -93,7 +193,11 @@ def _cells(d, meta):
             return data
     except Exception:
         pass
-    data = _build_cells(d, meta)
+    groups, coll = {}, {}
+    for p in meta['parts']:
+        p = dict(p, _path=d / (p['model'] + '.obj'), alpha=p.get('alpha'))
+        _add_part(p, _is_solid(p), groups, coll, cell_of=True)
+    data = ([(k, g) for k, g in groups.items()], coll)
     try:
         with open(cache, 'wb') as fh:
             pickle.dump((stamp, data), fh, protocol=4)
@@ -102,12 +206,50 @@ def _cells(d, meta):
     return data
 
 
-class Chunk:
-    __slots__ = ('node', 'lo', 'hi', 'solid', 'col', 'shown')
+# ───────────────────────── мир ─────────────────────────
+def _texture(root, name):
+    if name not in _tex:
+        _tex[name] = Texture(root / 'textures' / name)
+    return _tex[name]
 
-    def __init__(self, node, lo, hi, solid):
-        self.node, self.lo, self.hi, self.solid = node, lo, hi, solid
-        self.col, self.shown = False, True
+
+def _mesh(g, use_lm):
+    v, u, l = g
+    verts = [(v[i], v[i + 1], v[i + 2]) for i in range(0, len(v), 3)]
+    uvs = [(u[i], u[i + 1]) for i in range(0, len(u), 2)]
+    cols = [(l[i], l[i + 1], 0.0, 1.0) for i in range(0, len(l), 2)] if use_lm else None
+    return Mesh(vertices=verts, uvs=uvs, colors=cols, mode='triangle', static=True)
+
+
+def _entity(parent, root, g, tex_name, alpha, use_lm, lm_tex, double_sided=True):
+    tex = _texture(root, tex_name) if tex_name else None
+    e = Entity(parent=parent, model=_mesh(g, use_lm), texture=tex, double_sided=double_sided, shader=_SHADER)
+    e.set_shader_input('lightmap', lm_tex if (use_lm and lm_tex) else _WHITE)
+    e.set_shader_input('use_lm', 1.0 if (use_lm and lm_tex) else 0.0)
+    e.set_shader_input('has_tex', 1.0 if tex else 0.0)
+    e.set_shader_input('alpha_cut', 0.5 if alpha == 'test' else 0.0)
+    e.set_shader_input('flat_color', Vec4(.6, .75, .9, .3) if alpha == 'glass' else Vec4(.5, .5, .5, 1))
+    if alpha in ('blend', 'glass'):
+        e.setTransparency(TransparencyAttrib.M_alpha)
+    return e
+
+
+def _col_node(parent, arr, name):
+    node = CollisionNode(name)
+    node.setIntoCollideMask(MASK)
+    node.setFromCollideMask(BitMask32.allOff())
+    for i in range(0, len(arr), 9):
+        node.addSolid(CollisionPolygon(Point3(arr[i], arr[i + 1], arr[i + 2]),
+                                       Point3(arr[i + 3], arr[i + 4], arr[i + 5]),
+                                       Point3(arr[i + 6], arr[i + 7], arr[i + 8])))
+    return parent.attachNewNode(node)
+
+
+class Chunk:
+    __slots__ = ('node', 'lo', 'hi', 'shown')
+
+    def __init__(self, node, lo, hi):
+        self.node, self.lo, self.hi, self.shown = node, lo, hi, True
 
     def dist(self, p):
         dx = max(self.lo[0] - p[0], 0, p[0] - self.hi[0])
@@ -115,60 +257,236 @@ class Chunk:
         dz = max(self.lo[2] - p[2], 0, p[2] - self.hi[2])
         return (dx * dx + dy * dy + dz * dz) ** .5
 
-    def set_collider(self, on):
-        for e in self.solid:
-            e.collider = 'mesh' if on else None
-        self.col = on
+
+class Prop:
+    """Модель-проп (prop_static / prop_dynamic ...): создаётся лениво, когда игрок рядом."""
+    __slots__ = ('src', 'info', 'pos', 'holder', 'actor', 'shown', 'failed', 'opened')
+
+    def __init__(self, src, info):
+        self.src, self.info, self.pos = src, info, tuple(src['pos'])
+        self.holder, self.actor, self.shown, self.failed, self.opened = None, None, False, False, False
+
+    def anims(self):
+        return list(self.actor.getAnimNames()) if self.actor else list(self.info.get('anims', []))
+
+    def play(self, name, loop=False):
+        if self.actor and name in self.actor.getAnimNames():
+            (self.actor.loop if loop else self.actor.play)(name)
+            return True
+        return False
+
+
+_glb_cache = {}
+
+
+def _load_glb(path):
+    if path not in _glb_cache:
+        import gltf
+        from panda3d.core import Filename, NodePath
+        _glb_cache[path] = NodePath(gltf.load_model(Filename.fromOsSpecific(str(path))))
+    return _glb_cache[path]
 
 
 class World(Entity):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.chunks, self._i = [], 0
+        self.col, self.col_nodes, self._cell, self._pending = {}, {}, None, []
+        self.colroot = self.attachNewNode('cols')
+        self.brush_entities, self.doors, self.entities, self.by_class = {}, [], [], {}
+        self._markers = None
+        self.props, self.props_by_name, self._pi, self._root, self.pdoors = [], {}, 0, None, []
 
-    def stream(self, p, budget=.006, sync=False):
-        """Вызывать каждый кадр с позицией игрока: прячет далёкие чанки, строит/снимает коллизию."""
-        p = (p[0], p[1], p[2])
+    # --- стриминг ---
+    def stream(self, p, budget=.004, sync=False):
+        """Прячет далёкие чанки, строит/снимает коллизию вокруг игрока. Вызывать каждый кадр."""
         n = len(self.chunks)
-        if not n:
-            return
-        # видимость и снятие лишней коллизии: порциями по кругу
         for _ in range(n if sync else min(n, 40)):
             c = self.chunks[self._i]
             self._i = (self._i + 1) % n
-            dd = c.dist(p)
-            show = dd < VIEW
+            show = c.dist(p) < VIEW
             if show != c.shown:
                 c.node.enabled, c.shown = show, show
-            if c.col and dd > COL_KEEP:
-                c.set_collider(False)
-        # нужная коллизия — ближайшие первыми, в пределах бюджета времени
-        need = sorted(((c.dist(p), i) for i, c in enumerate(self.chunks) if c.solid and not c.col),
-                      key=lambda x: x[0])
+        np_ = len(self.props)
+        for _ in range(np_ if sync else min(np_, 24)):
+            pr = self.props[self._pi]
+            self._pi = (self._pi + 1) % np_
+            dx, dy, dz = pr.pos[0] - p[0], pr.pos[1] - p[1], pr.pos[2] - p[2]
+            near = dx * dx + dy * dy + dz * dz < PROP_R * PROP_R
+            if near != pr.shown:
+                self._prop_show(pr, near)
+        cell = (int(floor(p[0] / CELL)), int(floor(p[1] / CELL)), int(floor(p[2] / CELL)))
+        if cell != self._cell:
+            self._cell = cell
+            r = int(COL_R / CELL) + 1
+            cx, cy, cz = (cell[0] + .5) * CELL, (cell[1] + .5) * CELL, (cell[2] + .5) * CELL
+            want = []
+            for i in range(cell[0] - r, cell[0] + r + 1):
+                for j in range(cell[1] - r, cell[1] + r + 1):
+                    for k in range(cell[2] - r, cell[2] + r + 1):
+                        key = (i, j, k)
+                        if key in self.col and key not in self.col_nodes:
+                            d = ((i + .5) * CELL - p[0]) ** 2 + ((j + .5) * CELL - p[1]) ** 2 + ((k + .5) * CELL - p[2]) ** 2
+                            if d <= (COL_R + CELL) ** 2:
+                                want.append((d, key))
+            self._pending = [k for _, k in sorted(want, reverse=True)]       # ближние - с конца
+            for key in [k for k in self.col_nodes
+                        if ((k[0] + .5) * CELL - p[0]) ** 2 + ((k[1] + .5) * CELL - p[1]) ** 2
+                        + ((k[2] + .5) * CELL - p[2]) ** 2 > (COL_KEEP + CELL) ** 2]:
+                self.col_nodes.pop(key).removeNode()
         t0 = _t.perf_counter()
-        for dd, i in need:
-            if dd > COL_R:
-                break
-            self.chunks[i].set_collider(True)
+        while self._pending:
+            key = self._pending.pop()
+            if key not in self.col_nodes:
+                self.col_nodes[key] = _col_node(self.colroot, self.col[key], f'c{key}')
             if not sync and _t.perf_counter() - t0 > budget:
                 break
 
+    # --- пропсы ---
+    def setup_props(self, root, manifest):
+        self._root = Path(root)
+        for e in self.entities:
+            info = manifest.get((e.get('model') or '').lower())
+            if info and 'pos' in e:
+                p = Prop(e, info)
+                self.props.append(p)
+                if e.get('targetname'):
+                    self.props_by_name.setdefault(e['targetname'], []).append(p)
+                an = info.get('anims', [])
+                if 'open' in an and 'close' in an and not info.get('static'):
+                    self.pdoors.append(p)             # двери лифта и т.п.: открываются при приближении
 
-def load_portal_map(name, root=None):
+    def _prop_show(self, p, on):
+        if p.failed:
+            return
+        if on and p.holder is None:
+            try:
+                from direct.actor.Actor import Actor
+                model = _load_glb(self._root / p.info['file'])
+                rot = p.src.get('rot', (0, 0, 0))
+                holder = Entity(parent=self, position=p.pos, rotation=(rot[0], rot[1] + PROP_YAW_FIX, rot[2]))
+                if p.info.get('anims') and not p.info.get('static'):
+                    p.actor = Actor(model)
+                    p.actor.reparentTo(holder)
+                    names = p.actor.getAnimNames()
+                    want = (p.src.get('kv', {}).get('defaultanim') or '').lower()
+                    pick = next((n for n in names if n.lower() == want), None) or \
+                        next((n for n in names if n.lower() == 'idle'), None) or \
+                        next((n for n in names if n.lower().startswith('idle')), None)
+                    if pick:
+                        p.actor.loop(pick)
+                else:
+                    model.copyTo(holder)
+                p.holder = holder
+            except Exception as ex:
+                p.failed = True
+                print('проп не загрузился:', p.info.get('file'), ex)
+                return
+        if p.holder is not None and on != p.shown:
+            p.holder.enabled = on
+        p.shown = on
+
+    # --- двери ---
+    def tick(self, p, dt):
+        for pr in self.pdoors:                       # двери-пропсы с клипами open/close
+            if pr.actor is None or not pr.shown:
+                continue
+            d2 = (pr.pos[0] - p[0]) ** 2 + (pr.pos[1] - p[1]) ** 2 + (pr.pos[2] - p[2]) ** 2
+            if not pr.opened and d2 < 4.5 ** 2:
+                pr.play('open')
+                pr.opened = True
+            elif pr.opened and d2 > 7.0 ** 2:
+                pr.play('close')
+                pr.opened = False
+        for d in self.doors:
+            near = (Vec3(p[0], p[1], p[2]) - d['center']).length() < d['reach']
+            d['t'] = min(1.0, d['t'] + dt * d['speed'] / d['dist']) if near else max(0.0, d['t'] - dt * d['speed'] / d['dist'])
+            d['holder'].position = d['dir'] * (d['dist'] * d['t'])
+
+    # --- отладка: метки сущностей ---
+    def show_markers(self, on=True):
+        if self._markers is None and on:
+            self._markers = Entity(parent=self)
+            for e in self.entities:
+                if 'pos' in e and e['classname'].startswith(MARKER_CLASSES):
+                    h = abs(hash(e['classname']))
+                    Entity(parent=self._markers, model='cube', position=e['pos'], scale=.35,
+                           color=color.rgba32(60 + h % 180, 60 + (h >> 8) % 180, 60 + (h >> 16) % 180, 255))
+        if self._markers is not None:
+            self._markers.enabled = on
+        return self._markers
+
+
+def _door_info(src):
+    kv = src.get('kv', {})
+    try:
+        pit, yaw = (float(x) for x in (kv.get('movedir', '0 0 0').split() + ['0', '0'])[:2])
+    except ValueError:
+        return None
+    s = (cos(radians(pit)) * cos(radians(yaw)), cos(radians(pit)) * sin(radians(yaw)), -sin(radians(pit)))
+    direction = Vec3(s[0], s[2], s[1])                         # Source (x,y,z) -> Ursina (x,z,y)
+    b = src.get('bounds') or [[0, 0, 0], [1, 1, 1]]
+    size = [abs(b[1][i] - b[0][i]) for i in range(3)]
+    dist = sum(abs(direction[i]) * size[i] for i in range(3)) - float(kv.get('lip', 0)) * UNIT
+    pos = src.get('pos', [0, 0, 0])
+    center = Vec3(*[pos[i] + (b[0][i] + b[1][i]) / 2 for i in range(3)])
+    return direction, max(dist, .1), max(float(kv.get('speed', 100)) * UNIT, .2), center
+
+
+def load_portal_map(name, root=None, lightmaps=True, brushes=True, props=True):
+    global _SHADER, _WHITE
+    from PIL import Image
     root = Path(root) if root else Path(__file__).parent
     d = root / 'maps' / name
     meta = json.loads((d / 'map.json').read_text())
+    if _SHADER is None:
+        _SHADER = Shader(language=Shader.GLSL, vertex=_VERT, fragment=_FRAG)
+        _WHITE = Texture(Image.new('RGB', (1, 1), (128, 128, 128)))
+    lm_tex = Texture(d / meta['lightmap']) if lightmaps and meta.get('lightmap') else None
     world = World()
-    for lo, hi, parts in _cells(d, meta):
-        node = Entity(parent=world)
-        solid = []
-        for tex, is_solid, verts, uvs in parts:
-            e = Entity(parent=node, model=Mesh(vertices=verts, uvs=uvs, mode='triangle', static=True),
-                       texture=_texture(root, tex) if tex else None,
-                       color=color.white if tex else color.rgb32(90, 130, 70), double_sided=True)
-            if is_solid:
-                solid.append(e)
-        world.chunks.append(Chunk(node, lo, hi, solid))
+    groups, coll = _world_data(d, meta)
+    world.col = coll
+    cells = {}
+    for (cell, tex, alpha, use_lm), g in groups:
+        node = cells.get(cell)
+        if node is None:
+            node = cells[cell] = [Entity(parent=world), [1e9] * 3, [-1e9] * 3]
+        _entity(node[0], root, g, tex, alpha, use_lm, lm_tex)
+        for ax in range(3):
+            s = g[0][ax::3]
+            node[1][ax], node[2][ax] = min(node[1][ax], min(s)), max(node[2][ax], max(s))
+    world.chunks = [Chunk(n, lo, hi) for n, lo, hi in cells.values()]
+
+    world.entities = meta.get('entities', [])
+    for e in world.entities:
+        world.by_class.setdefault(e['classname'], []).append(e)
+    if brushes:
+        srcs = {e['brush']: e for e in world.entities if 'brush' in e}
+        for mi, b in meta.get('brushes', {}).items():
+            mi, src = int(mi), srcs.get(int(mi))
+            cls = src['classname'] if src else ''
+            holder = Entity(parent=world)
+            holder.src = src
+            bg, bc = {}, {}
+            for p in b['parts']:
+                p = dict(p, _path=d / (p['model'] + '.obj'), alpha=p.get('alpha'))
+                _add_part(p, cls in SOLID_BRUSH and _is_solid(p), bg, bc)
+            for (_, tex, alpha, use_lm), g in bg.items():
+                _entity(holder, root, g, tex, alpha, use_lm, lm_tex)
+            for ck, arr in bc.items():
+                _col_node(holder, arr, f'b{mi}_{ck}')
+            world.brush_entities[mi] = holder
+            if cls.startswith('func_door') and 'rotating' not in cls and src:
+                info = _door_info(src)
+                if info:
+                    world.doors.append({'holder': holder, 'dir': info[0], 'dist': info[1], 'speed': info[2],
+                                        'center': info[3], 'reach': 3.5 + info[1] / 2, 't': 0.0})
+    if props and (root / 'models.json').exists():
+        try:
+            import gltf  # noqa: F401
+            world.setup_props(root, json.loads((root / 'models.json').read_text()))
+        except ImportError:
+            print('пропсы выключены: нет модуля gltf (pip install panda3d-gltf)')
     spawn = tuple(meta['spawn'])
     world.stream(spawn, sync=True)               # коллизия вокруг старта готова сразу
     return world, spawn

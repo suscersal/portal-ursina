@@ -1571,7 +1571,8 @@ menu = Entity(parent=camera.ui, z=-2, enabled=False)
 
 def pick(n):
     global editing
-    menu.enabled, editing, ghost.enabled = False, False, False
+    menu.enabled, editing = False, False
+    if ghost: ghost.enabled = False
     if not TOUCH:
         mouse.locked = True
     restart(n)
@@ -1601,8 +1602,8 @@ def toggle_menu():
     b = Button(parent=menu, text='Редактор уровня', scale=(.6, .05), x=.31, y=.3 - len(LEVELS) % 10 * .056,
                color=color.rgba32(120, 70, 20, 235))
     b.on_click = start_editor
-    if os.path.isdir(os.path.join(HERE, 'maps')):
-        b = Button(parent=menu, text='Карты Portal', scale=(.6, .065), x=.31, y=.3 - (len(LEVELS) % 7 + 1) * .072,
+    if os.path.isdir(os.path.join(HERE, 'portal_data', 'maps')):
+        b = Button(parent=menu, text='Карты Portal', scale=(.6, .065), x=b.x, y=b.y - .072,
                    color=color.rgba32(30, 90, 120, 235))
         b.on_click = open_maps
 

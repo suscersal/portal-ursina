@@ -20,20 +20,23 @@ lightmaps=False - без lightmap-шейдера (если картинка ро
 """
 import builtins
 import json
+import os
 import pickle
 import time as _t
 from array import array
 from math import floor, cos, sin, radians
 from pathlib import Path
+from panda3d.core import loadPrcFileData
+loadPrcFileData('', 'notify-level-collide fatal')
 from panda3d.core import (BitMask32, CollisionHandlerQueue, CollisionNode, CollisionPolygon,
                           CollisionSegment, CollisionTraverser, Point3, TransparencyAttrib)
 from ursina import Entity, Mesh, Texture, Shader, Vec3, Vec4, color
 
-CHUNK = 20.0                 # размер чанка рендера, м
-VIEW = 170.0                 # дальше чанки скрываются
-CELL = 4.0                   # размер ячейки коллизии, м
-COL_R = 9.0                  # коллизия строится в этом радиусе от игрока
-COL_KEEP = 16.0              # ...и снимается дальше этого
+CHUNK = float(os.environ.get('PORTAL_CHUNK', '40'))     # размер чанка рендера, м (больше - меньше чанков и draw call'ов)
+VIEW = float(os.environ.get('PORTAL_VIEW', '100'))     # дальше чанки скрываются (меньше - больше fps)
+CELL = 2.5                   # размер ячейки коллизии, м
+COL_R = 4.5                  # коллизия строится в этом радиусе от игрока
+COL_KEEP = 8.0               # ...и снимается дальше этого
 UNIT = 0.03                  # м на единицу Source (= --scale конвертера; для speed/lip дверей)
 MASK = BitMask32.bit(5)      # маска коллизии карты
 NO_COLLIDE = ('lights_', 'signage_', 'clock', 'dev_', 'effects_', 'sprites', 'tools')
@@ -42,9 +45,17 @@ MARKER_CLASSES = ('info_player', 'weapon_', 'prop_portal', 'prop_dynamic', 'prop
                   'prop_button', 'prop_weighted', 'prop_testchamber', 'prop_laser', 'prop_energy',
                   'prop_tractor', 'prop_wall', 'prop_under', 'npc_', 'item_', 'env_portal', 'point_laser')
 BOTH_SIDES = True            # стекло/окна: коллизия с обеих сторон (это тонкие плоскости)
-PROP_YAW_FIX = 0.0           # если модели-пропсы повёрнуты неверно - поправка в градусах к повороту по Y
-PROP_R = 60.0                # пропсы создаются/показываются в этом радиусе от игрока
-CACHE_VER = 4
+PROP_YAW_FIX = {'round_elevator': -90.0, 'door_01_lftdoor': -90.0, 'door_01_rtdoor': -90.0}   # подстрока имени модели -> поправка к повороту по Y, градусы (лифт: проём смотрел поперёк)
+PROP_R = float(os.environ.get('PORTAL_PROP', '35'))                  # пропсы создаются/показываются в этом радиусе от игрока
+MIN_AREA2 = 5e-4             # треугольники мельче (длина векторного произведения) в коллизию не идут: Panda ругается на них
+CACHE_VER = 8
+# запасной список (если в map.json нет флага np от конвертера): в этих материалах портал не ставится
+NOPORTAL_WORDS = ('glass', 'grate', 'light', 'signage', 'dev_', 'props_', 'slides', 'objects_', 'liquid', 'hull',
+                  '_bts_', 'models_', 'door', 'vista', 'window', 'vent', 'track', 'truss', 'lift', 'stair',
+                  'beam', 'duct', 'clock', 'hazard')
+NOPORTAL_ALWAYS = ('glass', 'grate', 'lights_', 'signage', 'liquid', 'door', 'vent', 'track', 'truss', 'stair', 'dev_',
+                   'slides', 'clock', 'models_')
+MAX_CELLS = 600              # один треугольник коллизии кладётся максимум в столько ячеек
 
 _VERT = '''
 #version 140
@@ -83,14 +94,22 @@ _WHITE = None
 _tex = {}
 
 
+def _data_root(root=None):
+    """Папка с данными конвертера: portal_data/ рядом с файлом (если есть), иначе сам каталог файла."""
+    if root:
+        return Path(root)
+    here = Path(__file__).parent
+    return here / 'portal_data' if (here / 'portal_data').is_dir() else here
+
+
 def list_maps(root=None):
-    root = Path(root) if root else Path(__file__).parent
+    root = _data_root(root)
     return sorted(p.parent.name for p in (root / 'maps').glob('*/map.json'))
 
 
 # ───────────────────────── быстрые столкновения ─────────────────────────
 class Hit:
-    __slots__ = ('point', 'normal', 'distance')
+    __slots__ = ('point', 'normal', 'distance', 'noportal', 'grate')
 
 
 _caster = None
@@ -121,6 +140,9 @@ def cast(world, origin, direction, dist):
     h = Hit()
     h.point, h.normal = Vec3(p[0], p[1], p[2]), Vec3(n[0], n[1], n[2])
     h.distance = (h.point - Vec3(origin[0], origin[1], origin[2])).length()
+    nm = e.getIntoNode().getName()
+    h.noportal = nm[:2] == 'np'      # поверхность, на которую нельзя ставить портал
+    h.grate = nm[:2] == 'gr'         # решётка: стрелять порталом сквозь неё можно
     return h
 
 
@@ -148,12 +170,26 @@ def _parse(path):
     return V, LM, T, tris
 
 
-def _add_part(p, solid, groups, coll, cell_of=None):
-    """Раскладывает части по группам рендера и ячейкам коллизии. cell_of=None - без разбиения на чанки."""
+def _noportal(p):
+    """На эту часть (материал) нельзя ставить порталы: флаг SURF_NOPORTAL от конвертера (np) плюс стекло, решётки,
+    лампы и т.п. по имени (у них флага нет, но в игре портал туда не встаёт). Без флага в map.json - по списку слов."""
+    t = (p.get('texture') or '').lower()
+    if 'np' in p:
+        return bool(p['np']) or not t or any(w in t for w in NOPORTAL_ALWAYS)
+    return not t or any(w in t for w in NOPORTAL_WORDS)
+
+
+def _add_part(p, solid, groups, coll, cell_of=None, coll_np=None, coll_gr=None):
+    """Раскладывает части по группам рендера и ячейкам коллизии. cell_of=None - без разбиения на чанки.
+    Треугольник коллизии попадает во ВСЕ ячейки, которые он задевает (большие панели стекла до 15 м
+    иначе пропадали: ячейка строится только рядом с игроком, а центр огромного треугольника далеко)."""
     V, LM, T, tris = _parse(p['_path'])
     if not tris:
         return
     use_lm = LM[0] is not None
+    grate = 'grate' in (p.get('texture') or '').lower()
+    target = coll_gr if (coll_gr is not None and grate) else coll_np if (coll_np is not None and _noportal(p)) else coll
+    both = BOTH_SIDES and (p['alpha'] in ('glass', 'blend') or 'glass' in (p.get('texture') or '').lower())
     for (a, ta), (b, tb), (c, tc) in tris:
         va, vb, vc = V[a], V[b], V[c]
         cx, cy, cz = ((va[0] + vb[0] + vc[0]) / 3, (va[1] + vb[1] + vc[1]) / 3, (va[2] + vb[2] + vc[2]) / 3)
@@ -166,16 +202,53 @@ def _add_part(p, solid, groups, coll, cell_of=None):
         if use_lm:
             for i in (a, b, c):
                 g[2].extend(LM[i])
-        if solid:
-            ck = (int(floor(cx / CELL)), int(floor(cy / CELL)), int(floor(cz / CELL)))
-            arr = coll.get(ck)
-            if arr is None:
-                arr = coll[ck] = array('f')
-            for v in (va, vb, vc):
-                arr.extend(v)
-            if BOTH_SIDES and p['alpha'] in ('glass', 'blend'):          # обратная сторона
-                for v in (va, vc, vb):
+        ux, uy, uz = vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]
+        wx, wy, wz = vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]
+        crx, cry, crz = uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx
+        if solid and (crx * crx + cry * cry + crz * crz) > MIN_AREA2 * MIN_AREA2:
+            _tri_to_cells(target, va, vb, vc, both)
+
+
+def _tri_to_cells(target, va, vb, vc, both=False):
+    """Треугольник коллизии - во ВСЕ ячейки, которые он задевает."""
+    lo = [int(floor(min(va[i], vb[i], vc[i]) / CELL)) for i in range(3)]
+    hi = [int(floor(max(va[i], vb[i], vc[i]) / CELL)) for i in range(3)]
+    if (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1) > MAX_CELLS:
+        c = [(va[i] + vb[i] + vc[i]) / 3 for i in range(3)]
+        lo = hi = [int(floor(c[i] / CELL)) for i in range(3)]
+    for i in range(lo[0], hi[0] + 1):
+        for j in range(lo[1], hi[1] + 1):
+            for k in range(lo[2], hi[2] + 1):
+                arr = target.get((i, j, k))
+                if arr is None:
+                    arr = target[(i, j, k)] = array('f')
+                for v in (va, vb, vc):
                     arr.extend(v)
+                if both:                                                 # обратная сторона
+                    for v in (va, vc, vb):
+                        arr.extend(v)
+
+
+def _add_clip(flat, target, both=True):
+    """Невидимая коллизия из BSP (клипы, платформы без граней): плоский список x y z, по 9 чисел на треугольник."""
+    for i in range(0, len(flat) - 8, 9):
+        va, vb, vc = tuple(flat[i:i + 3]), tuple(flat[i + 3:i + 6]), tuple(flat[i + 6:i + 9])
+        ux, uy, uz = vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]
+        wx, wy, wz = vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]
+        crx, cry, crz = uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx
+        if crx * crx + cry * cry + crz * crz > MIN_AREA2 * MIN_AREA2:
+            _tri_to_cells(target, va, vb, vc, both)
+
+
+def _brush_base(src):
+    """Где стоит браш-сущность. Если у неё есть origin-браш, геометрия в map.json лежит ЛОКАЛЬНО вокруг нуля
+    (границы bounds около нуля, а pos далеко) - тогда holder надо ставить в pos, иначе окна, решётки и платформы
+    окажутся в нуле карты. Если геометрия мировая - позиция нулевая."""
+    if not src or not src.get('pos') or not src.get('bounds'):
+        return Vec3(0, 0, 0)
+    b, p = src['bounds'], Vec3(*src['pos'])
+    c = Vec3(*[(b[0][i] + b[1][i]) / 2 for i in range(3)])
+    return p if c.length() < (c - p).length() else Vec3(0, 0, 0)
 
 
 def _is_solid(p):
@@ -193,11 +266,12 @@ def _world_data(d, meta):
             return data
     except Exception:
         pass
-    groups, coll = {}, {}
+    groups, coll, coll_np, coll_gr = {}, {}, {}, {}
     for p in meta['parts']:
         p = dict(p, _path=d / (p['model'] + '.obj'), alpha=p.get('alpha'))
-        _add_part(p, _is_solid(p), groups, coll, cell_of=True)
-    data = ([(k, g) for k, g in groups.items()], coll)
+        _add_part(p, _is_solid(p), groups, coll, cell_of=True, coll_np=coll_np, coll_gr=coll_gr)
+    _add_clip(meta.get('clip', {}).get('0', []), coll_np)             # playerclip мира
+    data = ([(k, g) for k, g in groups.items()], coll, coll_np, coll_gr)
     try:
         with open(cache, 'wb') as fh:
             pickle.dump((stamp, data), fh, protocol=4)
@@ -260,17 +334,27 @@ class Chunk:
 
 class Prop:
     """Модель-проп (prop_static / prop_dynamic ...): создаётся лениво, когда игрок рядом."""
-    __slots__ = ('src', 'info', 'pos', 'holder', 'actor', 'shown', 'failed', 'opened')
+    __slots__ = ('src', 'info', 'pos', 'holder', 'actor', 'shown', 'failed', 'opened', 'model')
 
     def __init__(self, src, info):
         self.src, self.info, self.pos = src, info, tuple(src['pos'])
-        self.holder, self.actor, self.shown, self.failed, self.opened = None, None, False, False, False
+        self.holder, self.actor, self.shown, self.failed, self.opened, self.model = None, None, False, False, False, None
+
+    def fix_pose(self, name):
+        """Каждая анимация задаёт корень по-своему: подбираем поворот Actor так, чтобы поза совпала с bind."""
+        if self.actor is not None and self.model is not None:
+            q = _anim_fix(self.model, f"{self.info['file']}:{name}", name)
+            if q is not None:
+                self.actor.setQuat(q)
+            else:
+                self.actor.clearTransform()
 
     def anims(self):
         return list(self.actor.getAnimNames()) if self.actor else list(self.info.get('anims', []))
 
     def play(self, name, loop=False):
         if self.actor and name in self.actor.getAnimNames():
+            self.fix_pose(name)
             (self.actor.loop if loop else self.actor.play)(name)
             return True
         return False
@@ -287,14 +371,50 @@ def _load_glb(path):
     return _glb_cache[path]
 
 
+_anim_fix_cache = {}
+
+
+def _anim_fix(model, key, anim):
+    """У моделей из mdl2glb ориентация корня в позах анимации отличается от bind-позы (двери лифта стояли
+    повёрнутыми на 90° к проёму). Возвращает кватернион поправки для Actor: net(anim) * C = net(bind)."""
+    if key in _anim_fix_cache:
+        return _anim_fix_cache[key]
+    C = None
+    try:
+        from direct.actor.Actor import Actor
+        from panda3d.core import Quat
+        a = Actor(model)
+        joints = a.getJoints()
+        jn = next((x.getName() for x in joints if x.getName() == 'Root'), joints[0].getName() if joints else None)
+        if jn and anim:
+            ex = a.exposeJoint(None, 'modelRoot', jn)
+            a.update(0)
+            qb = Quat(ex.getQuat(a))                     # корень в bind-позе
+            a.pose(anim, 0)
+            a.update(0)
+            qa = Quat(ex.getQuat(a))                     # корень в позе анимации
+            c = Quat(qa)
+            c.invertInPlace()
+            c = c * qb                                   # net(anim) * C = net(bind)
+            if abs(abs(c.getW()) - 1) > 1e-3:           # поправка нужна, если она не единичная
+                C = c
+        a.cleanup()
+        a.removeNode()
+    except Exception as ex:
+        print('поправка анимации не вычислена:', key, ex)
+    _anim_fix_cache[key] = C
+    return C
+
+
 class World(Entity):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.chunks, self._i = [], 0
-        self.col, self.col_nodes, self._cell, self._pending = {}, {}, None, []
+        self.col, self.col_np, self.col_gr, self.col_nodes, self._cell, self._pending = {}, {}, {}, {}, None, []
+        self.noportal_volumes = []
         self.colroot = self.attachNewNode('cols')
         self.brush_entities, self.doors, self.entities, self.by_class = {}, [], [], {}
-        self._markers = None
+        self._markers, self._colvis = None, False
         self.props, self.props_by_name, self._pi, self._root, self.pdoors = [], {}, 0, None, []
 
     # --- стриминг ---
@@ -325,7 +445,7 @@ class World(Entity):
                 for j in range(cell[1] - r, cell[1] + r + 1):
                     for k in range(cell[2] - r, cell[2] + r + 1):
                         key = (i, j, k)
-                        if key in self.col and key not in self.col_nodes:
+                        if (key in self.col or key in self.col_np or key in self.col_gr) and key not in self.col_nodes:
                             d = ((i + .5) * CELL - p[0]) ** 2 + ((j + .5) * CELL - p[1]) ** 2 + ((k + .5) * CELL - p[2]) ** 2
                             if d <= (COL_R + CELL) ** 2:
                                 want.append((d, key))
@@ -336,11 +456,44 @@ class World(Entity):
                 self.col_nodes.pop(key).removeNode()
         t0 = _t.perf_counter()
         while self._pending:
-            key = self._pending.pop()
-            if key not in self.col_nodes:
-                self.col_nodes[key] = _col_node(self.colroot, self.col[key], f'c{key}')
+            self._build_cell(self._pending.pop())
             if not sync and _t.perf_counter() - t0 > budget:
                 break
+
+    def _build_cell(self, key):
+        if key in self.col_nodes or not (key in self.col or key in self.col_np or key in self.col_gr):
+            return
+        grp = self.colroot.attachNewNode('c')
+        if key in self.col:
+            _col_node(grp, self.col[key], 'c')
+        if key in self.col_np:
+            _col_node(grp, self.col_np[key], 'np')
+        if key in self.col_gr:
+            _col_node(grp, self.col_gr[key], 'gr')
+        self.col_nodes[key] = grp
+        if self._colvis:
+            for n in grp.findAllMatches('**/+CollisionNode'):
+                n.show()
+
+    def ensure_around(self, p, r):
+        """Достроить коллизию в кубе радиусом r вокруг точки (для выстрелов портала и т.п.)."""
+        for i in range(int(floor((p[0] - r) / CELL)), int(floor((p[0] + r) / CELL)) + 1):
+            for j in range(int(floor((p[1] - r) / CELL)), int(floor((p[1] + r) / CELL)) + 1):
+                for k in range(int(floor((p[2] - r) / CELL)), int(floor((p[2] + r) / CELL)) + 1):
+                    self._build_cell((i, j, k))
+
+    def ensure_segment(self, o, d, t0, t1):
+        """Достроить коллизию в ячейках вдоль отрезка o + d*t, t in [t0, t1] (дальний луч)."""
+        t, step, seen = t0, CELL * .5, set()
+        while True:
+            key = (int(floor((o[0] + d[0] * t) / CELL)), int(floor((o[1] + d[1] * t) / CELL)),
+                   int(floor((o[2] + d[2] * t) / CELL)))
+            if key not in seen:
+                seen.add(key)
+                self._build_cell(key)
+            if t >= t1:
+                break
+            t = min(t1, t + step)
 
     # --- пропсы ---
     def setup_props(self, root, manifest):
@@ -364,7 +517,8 @@ class World(Entity):
                 from direct.actor.Actor import Actor
                 model = _load_glb(self._root / p.info['file'])
                 rot = p.src.get('rot', (0, 0, 0))
-                holder = Entity(parent=self, position=p.pos, rotation=(rot[0], rot[1] + PROP_YAW_FIX, rot[2]))
+                fix = next((v for k, v in PROP_YAW_FIX.items() if k in (p.src.get('model') or '').lower()), 0.0)
+                holder = Entity(parent=self, position=p.pos, rotation=(rot[0], rot[1] + fix, rot[2]))
                 if p.info.get('anims') and not p.info.get('static'):
                     p.actor = Actor(model)
                     p.actor.reparentTo(holder)
@@ -373,7 +527,9 @@ class World(Entity):
                     pick = next((n for n in names if n.lower() == want), None) or \
                         next((n for n in names if n.lower() == 'idle'), None) or \
                         next((n for n in names if n.lower().startswith('idle')), None)
+                    p.model = model
                     if pick:
+                        p.fix_pose(pick)                     # поза анимации = bind-поза (двери не «поперёк»)
                         p.actor.loop(pick)
                 else:
                     model.copyTo(holder)
@@ -401,7 +557,13 @@ class World(Entity):
         for d in self.doors:
             near = (Vec3(p[0], p[1], p[2]) - d['center']).length() < d['reach']
             d['t'] = min(1.0, d['t'] + dt * d['speed'] / d['dist']) if near else max(0.0, d['t'] - dt * d['speed'] / d['dist'])
-            d['holder'].position = d['dir'] * (d['dist'] * d['t'])
+            d['holder'].position = d['base'] + d['dir'] * (d['dist'] * d['t'])
+
+    # --- отладка: показать коллизию (полупрозрачные полигоны) ---
+    def show_collision(self, on=True):
+        self._colvis = on
+        for n in self.findAllMatches('**/+CollisionNode'):
+            (n.show if on else n.hide)()
 
     # --- отладка: метки сущностей ---
     def show_markers(self, on=True):
@@ -428,15 +590,15 @@ def _door_info(src):
     b = src.get('bounds') or [[0, 0, 0], [1, 1, 1]]
     size = [abs(b[1][i] - b[0][i]) for i in range(3)]
     dist = sum(abs(direction[i]) * size[i] for i in range(3)) - float(kv.get('lip', 0)) * UNIT
-    pos = src.get('pos', [0, 0, 0])
-    center = Vec3(*[pos[i] + (b[0][i] + b[1][i]) / 2 for i in range(3)])
+    base = _brush_base(src)
+    center = Vec3(*[base[i] + (b[0][i] + b[1][i]) / 2 for i in range(3)])
     return direction, max(dist, .1), max(float(kv.get('speed', 100)) * UNIT, .2), center
 
 
 def load_portal_map(name, root=None, lightmaps=True, brushes=True, props=True):
     global _SHADER, _WHITE
     from PIL import Image
-    root = Path(root) if root else Path(__file__).parent
+    root = _data_root(root)
     d = root / 'maps' / name
     meta = json.loads((d / 'map.json').read_text())
     if _SHADER is None:
@@ -444,8 +606,8 @@ def load_portal_map(name, root=None, lightmaps=True, brushes=True, props=True):
         _WHITE = Texture(Image.new('RGB', (1, 1), (128, 128, 128)))
     lm_tex = Texture(d / meta['lightmap']) if lightmaps and meta.get('lightmap') else None
     world = World()
-    groups, coll = _world_data(d, meta)
-    world.col = coll
+    groups, coll, coll_np, coll_gr = _world_data(d, meta)
+    world.col, world.col_np, world.col_gr = coll, coll_np, coll_gr
     cells = {}
     for (cell, tex, alpha, use_lm), g in groups:
         node = cells.get(cell)
@@ -460,27 +622,36 @@ def load_portal_map(name, root=None, lightmaps=True, brushes=True, props=True):
     world.entities = meta.get('entities', [])
     for e in world.entities:
         world.by_class.setdefault(e['classname'], []).append(e)
+        if e['classname'] == 'func_noportal_volume' and e.get('bounds'):
+            world.noportal_volumes.append(tuple(tuple(v) for v in e['bounds']))
     if brushes:
         srcs = {e['brush']: e for e in world.entities if 'brush' in e}
-        for mi, b in meta.get('brushes', {}).items():
-            mi, src = int(mi), srcs.get(int(mi))
+        clip = meta.get('clip', {})
+        ids = sorted({int(k) for k in meta.get('brushes', {})} | {int(k) for k in clip if k != '0'})
+        for mi in ids:
+            b, src = meta.get('brushes', {}).get(str(mi), {'parts': []}), srcs.get(mi)
             cls = src['classname'] if src else ''
-            holder = Entity(parent=world)
+            holder = Entity(parent=world, position=_brush_base(src))
             holder.src = src
-            bg, bc = {}, {}
+            bg, bc, bgr = {}, {}, {}
             for p in b['parts']:
                 p = dict(p, _path=d / (p['model'] + '.obj'), alpha=p.get('alpha'))
-                _add_part(p, cls in SOLID_BRUSH and _is_solid(p), bg, bc)
+                _add_part(p, cls in SOLID_BRUSH and _is_solid(p), bg, bc, coll_gr=bgr)
+            if cls in SOLID_BRUSH and str(mi) in clip:
+                _add_clip(clip[str(mi)], bc)                              # коллизия брашей без видимых граней
             for (_, tex, alpha, use_lm), g in bg.items():
                 _entity(holder, root, g, tex, alpha, use_lm, lm_tex)
             for ck, arr in bc.items():
-                _col_node(holder, arr, f'b{mi}_{ck}')
+                _col_node(holder, arr, f'np_b{mi}_{ck}')              # брашевые сущности: порталы нельзя
+            for ck, arr in bgr.items():
+                _col_node(holder, arr, f'gr_b{mi}_{ck}')              # решётки на брашах: порталом можно стрелять сквозь
             world.brush_entities[mi] = holder
             if cls.startswith('func_door') and 'rotating' not in cls and src:
                 info = _door_info(src)
                 if info:
                     world.doors.append({'holder': holder, 'dir': info[0], 'dist': info[1], 'speed': info[2],
-                                        'center': info[3], 'reach': 3.5 + info[1] / 2, 't': 0.0})
+                                        'center': info[3], 'reach': 3.5 + info[1] / 2, 't': 0.0,
+                                        'base': Vec3(*holder.position)})
     if props and (root / 'models.json').exists():
         try:
             import gltf  # noqa: F401

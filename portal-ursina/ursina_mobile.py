@@ -693,7 +693,7 @@ def cmd_run(main='main.py'):
     subprocess.run('sleep 2; am start --user 0 -n com.termux.x11/com.termux.x11.MainActivity',
                    shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     env = ('DISPLAY=:0 GALLIUM_DRIVER=virpipe MESA_GL_VERSION_OVERRIDE=4.3 '
-           'MESA_GLSL_VERSION_OVERRIDE=430 PULSE_SERVER=127.0.0.1 URSINA_TOUCH=1 PYTHONPATH=/app')
+           'MESA_GLSL_VERSION_OVERRIDE=430 PULSE_SERVER=127.0.0.1 ALSOFT_DRIVERS=pulse URSINA_TOUCH=1 PYTHONPATH=/app')
     _proot(f'cd /app && env {env} {VENV}/bin/python {main}', extra='--shared-tmp')
 
 
